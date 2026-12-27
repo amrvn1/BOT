@@ -71,14 +71,35 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", default="data/synthetic5")
     parser.add_argument("--years", type=float, default=3.0)
+    parser.add_argument("--timeframe", choices=("M1", "M5", "M15", "M30"), default="M15")
     args = parser.parse_args()
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    timeframe = args.timeframe.upper()
+    timeframe_minutes = {"M1": 1, "M5": 5, "M15": 15, "M30": 30}[timeframe]
+    bars_per_year = int(round(365 * 24 * 60 / timeframe_minutes))
     for idx, (symbol, (price, vol)) in enumerate(SYMBOLS.items()):
-        m15 = make_symbol(symbol, price, vol, args.years, seed=100 + idx)
-        m15.to_csv(out / f"{symbol}_M15.csv", index=False)
-        to_h1(m15).to_csv(out / f"{symbol}_H1.csv", index=False)
-        print(f"{symbol}: {len(m15)} M15 bars, {m15['time'].iloc[0]} -> {m15['time'].iloc[-1]}")
+        rng = np.random.default_rng(100 + idx)
+        n = int(round(args.years * bars_per_year))
+        step_vol = vol / np.sqrt(bars_per_year)
+        rets = rng.normal(0.0, step_vol, n)
+        close = price * np.exp(np.cumsum(rets))
+        open_ = np.r_[price, close[:-1]]
+        wick = np.abs(rng.normal(0.0, step_vol * 0.5, n)) * close
+        high = np.maximum(open_, close) + wick
+        low = np.minimum(open_, close) - wick
+        time = pd.date_range("2022-01-03 00:00:00", periods=n, freq=f"{timeframe_minutes}min", tz="UTC")
+        bars = pd.DataFrame({
+            "time": time,
+            "open": open_,
+            "high": high,
+            "low": low,
+            "close": close,
+            "tick_volume": rng.integers(80, 1500, n),
+        })
+        bars.to_csv(out / f"{symbol}_{timeframe}.csv", index=False)
+        to_h1(bars).to_csv(out / f"{symbol}_H1.csv", index=False)
+        print(f"{symbol}: {len(bars)} {timeframe} bars, {bars['time'].iloc[0]} -> {bars['time'].iloc[-1]}")
 
 
 if __name__ == "__main__":

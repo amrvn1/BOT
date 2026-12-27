@@ -95,6 +95,16 @@ DEFAULT_SETTINGS = {
     "max_daily_loss_pct": 0.03,
     "min_confidence": 0.55,
     "max_concurrent_positions": 3,
+    "max_trades_per_day": 0,
+    "max_weekly_loss_pct": 0.05,
+    "consecutive_loss_limit": 0,
+    "max_currency_exposure_pct": 0.10,
+    "kill_switch_drawdown_pct": 0.10,
+    "kill_switch_error_rate": 0.50,
+    "max_leverage": 30.0,
+    "stop_out_level": 0.10,
+    "monte_carlo_ruin_fraction": 0.20,
+    "monte_carlo_seed": 42,
 
     "magic_number": 20260927,
     "order_deviation": 20,
@@ -104,8 +114,10 @@ DEFAULT_SETTINGS = {
     "order_max_deviation": 50,             # max slippage tolerance (points) after requotes
     "order_max_chase_frac_of_sl": 0.25,    # never accept a price this far (x stop distance) worse than the signal
     "order_retry_delay_sec": 2,
+    "max_tick_age_sec": 5.0,
 
     "retrain_every_candles": 20,
+    "retrain_schedule": "daily",
     "model_promotion_tolerance": 0.9,
     "walk_forward_folds": 5,
     "walk_forward_test_size": None,
@@ -126,6 +138,13 @@ DEFAULT_SETTINGS = {
 
     "spread_cost_pips_estimate": 1.5,
     "slippage_pips": 0.0,
+    "rollover_spread_multiplier": 2.0,
+    "quiet_session_spread_pips": 1.0,
+    "news_spread_widening_pips": 2.0,
+    "commission_pips_round_trip": 0.0,
+    "swap_long_pips_per_day": 0.0,
+    "swap_short_pips_per_day": 0.0,
+    "fill_mode": "conservative",
 
     "enable_trailing_sl": True,
     "trailing_sl_activation_atr": 1.0,
@@ -138,6 +157,19 @@ DEFAULT_SETTINGS = {
     "auto_news_blackout": True,
     "news_blackout_pre_mins": 15,
     "news_blackout_post_mins": 15,
+    "news_calendar_fetched": False,
+    "fail_closed_news_blackout": True,
+    "enable_news_blackout": False,
+    "broker_timezone": "UTC",
+    "enable_session_filter": False,
+    "session_windows": [],
+    "enable_rollover_blackout": False,
+    "enable_spread_gate": False,
+    "spread_gate_fraction": 0.25,
+    "enable_regime_filter": False,
+    "adx_min": 25.0,
+    "atr_percentile_min": 0.20,
+    "bb_width_percentile_min": 0.20,
 
     "enable_ensemble": True,
     "enable_confidence_sizing": True,
@@ -146,6 +178,9 @@ DEFAULT_SETTINGS = {
 
     "enable_correlation_guard": True,
     "max_correlation_threshold": 0.8,
+    "enable_context_currency_strength": False,
+    "enable_context_usd_proxy": False,
+    "enable_context_correlation": False,
 
     "enable_telegram_alerts": False,
     "telegram_bot_token": "",

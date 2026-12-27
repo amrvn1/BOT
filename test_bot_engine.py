@@ -868,5 +868,171 @@ class TestHTFTrainingHistory(unittest.TestCase):
         self.assertEqual(eng._htf_history_count("M15", "H4", 10000), 875)
 
 
+class TestExecutionRobustness(unittest.TestCase):
+    def setUp(self):
+        self.eng = BotEngine(config={
+            "symbols": ["EURUSD"],
+            "timeframe": "M5",
+            "bars": 500,
+            "live_trading": False,
+        }, event_queue=queue.Queue())
+
+    def test_incremental_cache_reuses_and_appends_bars(self):
+        from execution_robustness import IncrementalBarCache
+
+        cache = IncrementalBarCache(max_bars=4)
+        cache.update("EURUSD", "M5", [
+            {"time": 1, "close": 1.100},
+            {"time": 2, "close": 1.101},
+        ])
+        cache.update("EURUSD", "M5", [
+            {"time": 2, "close": 1.102},
+            {"time": 3, "close": 1.103},
+        ])
+        bars = cache.get("EURUSD", "M5")
+        self.assertEqual([b["time"] for b in bars], [1, 2, 3])
+        self.assertEqual(bars[-1]["close"], 1.103)
+
+    def test_stale_tick_is_rejected(self):
+        from execution_robustness import tick_is_fresh
+
+        now = 1_700_000_100
+        tick = types.SimpleNamespace(time=1_700_000_050)
+        self.assertTrue(tick_is_fresh(tick, now, max_age_sec=60))
+        self.assertFalse(tick_is_fresh(tick, now, max_age_sec=10))
+
+    def test_spread_gate_rejects_wide_live_spread(self):
+        from execution_robustness import live_spread_allowed
+
+        info = types.SimpleNamespace(spread=40)
+        self.assertTrue(live_spread_allowed(info, 50))
+        self.assertFalse(live_spread_allowed(info, 30))
+
+    def test_partial_and_done_fills_are_distinguishable(self):
+        from execution_robustness import classify_fill
+
+        self.assertEqual(classify_fill(10009, 1.0, 0.5), "PARTIAL")
+        self.assertEqual(classify_fill(10009, 1.0, 1.0), "FULL")
+        self.assertEqual(classify_fill(10030, 1.0, 0.0), "REJECTED")
+
+    def test_fetch_failure_keeps_existing_cache(self):
+        from execution_robustness import merge_fetched_bars
+
+        old = [{"time": 1, "close": 1.10}]
+        self.assertEqual(merge_fetched_bars(old, None), old)
+
+    def test_market_limit_and_stop_order_types_are_distinct(self):
+        from execution_robustness import classify_order_type
+
+        self.assertEqual(classify_order_type("MARKET_BUY"), "market")
+        self.assertEqual(classify_order_type("LIMIT_BUY"), "limit")
+        self.assertEqual(classify_order_type("STOP_BUY"), "stop")
+        self.assertEqual(classify_order_type("STOP_LOSS"), "stop_loss")
+
+    def test_confirmed_bar_entry_is_next_executable_bar(self):
+        from execution_robustness import confirmed_bar_entry
+
+        self.assertEqual(
+            confirmed_bar_entry(signal_close=1.10000, next_open=1.10020, bid=1.10015, ask=1.10025, side="BUY"),
+            1.10025,
+        )
+        self.assertEqual(
+            confirmed_bar_entry(signal_close=1.10000, next_open=1.09980, bid=1.09975, ask=1.09985, side="SELL"),
+            1.09975,
+        )
+
+
+class TestRiskLayer(unittest.TestCase):
+    def setUp(self):
+        self.eng = BotEngine(config={
+            "symbols": ["EURUSD"],
+            "risk_per_trade": 0.01,
+            "max_daily_loss_pct": 0.03,
+            "max_weekly_loss_pct": 0.05,
+            "max_trades_per_day": 5,
+            "consecutive_loss_limit": 3,
+            "max_currency_exposure_pct": 0.10,
+            "max_total_risk_pct": 0.05,
+            "kill_switch_drawdown_pct": 0.10,
+            "kill_switch_error_rate": 0.50,
+        }, event_queue=queue.Queue())
+
+    def test_daily_limit_blocks_at_exact_boundary(self):
+        self.assertTrue(self.eng.loss_limit_reached(
+            opening_equity=10000.0, current_equity=9700.0,
+            limit_fraction=0.03,
+        ))
+        self.assertFalse(self.eng.loss_limit_reached(
+            opening_equity=10000.0, current_equity=9701.0,
+            limit_fraction=0.03,
+        ))
+
+    def test_weekly_limit_blocks_at_boundary(self):
+        self.assertTrue(self.eng.loss_limit_reached(
+            10000.0, 9500.0, 0.05
+        ))
+
+    def test_trade_count_limit_blocks_at_and_above_limit(self):
+        self.assertTrue(self.eng.trade_count_limit_reached(5, 5))
+        self.assertTrue(self.eng.trade_count_limit_reached(6, 5))
+        self.assertFalse(self.eng.trade_count_limit_reached(4, 5))
+
+    def test_consecutive_loss_circuit_breaker(self):
+        self.assertTrue(self.eng.consecutive_loss_limit_reached(
+            [True, True, True], 3
+        ))
+        self.assertFalse(self.eng.consecutive_loss_limit_reached(
+            [True, False, True], 3
+        ))
+
+    def test_currency_exposure_and_total_risk_boundaries(self):
+        exposure = {"EUR": 0.04, "USD": 0.04}
+        self.assertFalse(self.eng.currency_exposure_limit_reached(exposure, 0.10))
+        exposure["EUR"] = 0.10
+        self.assertTrue(self.eng.currency_exposure_limit_reached(exposure, 0.10))
+        self.assertTrue(self.eng.total_risk_limit_reached(0.05, 0.05))
+        self.assertFalse(self.eng.total_risk_limit_reached(0.049, 0.05))
+
+    def test_kill_switch_trips_on_drawdown_or_error_rate(self):
+        self.assertTrue(self.eng.kill_switch_reached(
+            drawdown_fraction=0.10,
+            error_rate=0.10,
+            drawdown_limit=0.10,
+            error_limit=0.50,
+        ))
+        self.assertTrue(self.eng.kill_switch_reached(
+            drawdown_fraction=0.02,
+            error_rate=0.50,
+            drawdown_limit=0.10,
+            error_limit=0.50,
+        ))
+        self.assertFalse(self.eng.kill_switch_reached(
+            drawdown_fraction=0.099,
+            error_rate=0.49,
+            drawdown_limit=0.10,
+            error_limit=0.50,
+        ))
+
+    def test_leverage_check_blocks_above_limit(self):
+        from risk_layer import leverage_limit_reached
+
+        self.assertTrue(leverage_limit_reached(notional=120000.0, equity=10000.0, max_leverage=10.0))
+        self.assertFalse(leverage_limit_reached(notional=100000.0, equity=10000.0, max_leverage=10.0))
+
+    def test_stop_out_distance_and_margin_check_boundaries(self):
+        from risk_layer import stop_out_distance_ok
+
+        self.assertTrue(stop_out_distance_ok(equity=10000.0, used_margin=8000.0, stop_out_level=0.10))
+        self.assertFalse(stop_out_distance_ok(equity=10000.0, used_margin=9001.0, stop_out_level=0.10))
+
+    def test_offline_kelly_cross_check_is_capped(self):
+        from risk_layer import kelly_fraction
+
+        raw = kelly_fraction(0.60, 2.0)
+        capped = min(raw, 0.01)
+        self.assertAlmostEqual(raw, 0.40)
+        self.assertEqual(capped, 0.01)
+
+
 if __name__ == "__main__":
     unittest.main()

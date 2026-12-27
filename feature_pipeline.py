@@ -6,6 +6,7 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
+from bug_audit import WilderADX, WilderRSI
 
 
 FEATURES = [
@@ -195,20 +196,7 @@ def pip_size(symbol: str = "EURUSD", configured: Optional[float] = None) -> floa
 
 
 def _adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    up_move = df["high"].diff()
-    down_move = -df["low"].diff()
-    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
-    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
-    tr = pd.concat([
-        df["high"] - df["low"],
-        (df["high"] - df["close"].shift()).abs(),
-        (df["low"] - df["close"].shift()).abs(),
-    ], axis=1).max(axis=1)
-    atr = tr.rolling(period).mean()
-    plus_di = 100 * plus_dm.rolling(period).mean() / atr.replace(0, np.nan)
-    minus_di = 100 * minus_dm.rolling(period).mean() / atr.replace(0, np.nan)
-    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
-    return dx.rolling(period).mean()
+    return WilderADX(period=period).calculate(df)
 
 
 def _base_features(df: pd.DataFrame, ema_fast: int = 21, ema_slow: int = 89,
@@ -226,10 +214,7 @@ def _base_features(df: pd.DataFrame, ema_fast: int = 21, ema_slow: int = 89,
     out["momentum"] = close.pct_change(10)
     out["volatility"] = out["return"].rolling(20).std()
 
-    delta = close.diff()
-    gain = delta.where(delta > 0, 0).rolling(14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
-    out["rsi"] = 100 - (100 / (1 + gain / loss.replace(0, np.nan)))
+    out["rsi"] = WilderRSI(period=14).calculate(close)
 
     true_range = pd.concat([
         out["high"] - out["low"],
@@ -241,7 +226,7 @@ def _base_features(df: pd.DataFrame, ema_fast: int = 21, ema_slow: int = 89,
     out["atr"] = atr_abs / close
     out["volume_change"] = out["tick_volume"].pct_change()
     sma20 = close.rolling(20).mean()
-    std20 = close.rolling(20).std()
+    std20 = close.rolling(20).std(ddof=0)
     out["bb_width"] = (4 * std20) / sma20
 
     ema12 = close.ewm(span=12, adjust=False).mean()

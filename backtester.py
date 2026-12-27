@@ -29,6 +29,10 @@ from feature_pipeline import FEATURES, STRICTNESS_TIERS
 from feature_pipeline import create_features as _shared_create_features
 from feature_pipeline import create_target as _shared_create_target
 from feature_pipeline import feature_names, regime_strategy_signal
+from cost_model import CostModel, is_stop_triggered, cost_fraction_of_stop, break_even_win_rate, rollover_count
+from session_analysis import add_regime_columns, broker_time, classify_session, news_blackout_allows, regime_filter_allows, spread_gate_allows
+from context_features import add_context_features
+from bug_audit import sharpe_status, swap_charge
 
 try:
     import xgboost as xgb
@@ -42,6 +46,13 @@ DEFAULT_CONFIG = {
     "label_atr_multiplier": 0.5,
     "spread_cost_pips_estimate": 1.5,
     "slippage_pips": 0.0,
+    "rollover_spread_multiplier": 2.0,
+    "quiet_session_spread_pips": 1.0,
+    "news_spread_widening_pips": 2.0,
+    "commission_pips_round_trip": 0.0,
+    "swap_long_pips_per_day": 0.0,
+    "swap_short_pips_per_day": 0.0,
+    "fill_mode": "conservative",
     "atr_sl_multiplier": 1.5,
     "atr_tp_multiplier": 3.0,
     "enable_partial_close": True,
@@ -50,6 +61,7 @@ DEFAULT_CONFIG = {
     "enable_trailing_sl": True,
     "trailing_sl_activation_atr": 1.0,
     "trailing_sl_distance_atr": 1.0,
+    "time_stop_bars": 0,
     "min_confidence": 0.55,
     "walk_forward_folds": 5,
     "walk_forward_test_size": None,
@@ -57,6 +69,7 @@ DEFAULT_CONFIG = {
     "walk_forward_purge_bars": None,
     "walk_forward_embargo_bars": 5,
     "enable_ensemble": True,
+    "retrain_schedule": "daily",
     "initial_balance": 10_000.0,
     "risk_per_trade": 0.01,
     "enable_drawdown_sizing": True,
@@ -76,6 +89,19 @@ DEFAULT_CONFIG = {
     "mean_reversion_rsi_low": 30.0,
     "mean_reversion_rsi_high": 70.0,
     "require_ai_confirmation": True,
+    "broker_timezone": "UTC",
+    "enable_session_filter": False,
+    "session_windows": [],
+    "enable_rollover_blackout": False,
+    "enable_spread_gate": False,
+    "spread_gate_fraction": 0.25,
+    "enable_regime_filter": False,
+    "adx_min": 25.0,
+    "atr_percentile_min": 0.20,
+    "bb_width_percentile_min": 0.20,
+    "enable_news_blackout": False,
+    "news_calendar_fetched": True,
+    "fail_closed_news_blackout": True,
 }
 
 
@@ -95,6 +121,12 @@ class Trade:
     risk_multiplier: float
     partial_price: float = 0.0
     partial_fraction: float = 0.0
+    cost_pips: float = 0.0
+    cost_fraction_of_stop: float = 0.0
+    spread_pips: float = 0.0
+    slippage_pips: float = 0.0
+    commission_pips: float = 0.0
+    swap_pips: float = 0.0
 
 
 @dataclass
@@ -115,6 +147,10 @@ class FoldResult:
     expectancy_r: float
     max_drawdown_pct: float
     ending_balance: float
+    trades_per_day: float = 0.0
+    average_cost_fraction_of_stop: float = 0.0
+    break_even_win_rate: Optional[Dict[str, float]] = None
+    sharpe: Optional[Dict[str, Any]] = None
 
 
 def _pip_size(symbol: str, configured: Optional[float]) -> float:
@@ -144,12 +180,22 @@ def normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
         out["time"] = pd.to_datetime(out["time"], utc=True)
     for col in ["open", "high", "low", "close", "tick_volume"]:
         out[col] = pd.to_numeric(out[col], errors="coerce")
-    out = out.dropna(subset=["time", "open", "high", "low", "close"])
-    out = out.sort_values("time").drop_duplicates("time").reset_index(drop=True)
+    if out["time"].isna().any():
+        raise ValueError("Invalid or mixed timestamp precision")
+    if out["time"].duplicated().any():
+        raise ValueError("Duplicate timestamps are not allowed")
+    if not out["time"].is_monotonic_increasing:
+        raise ValueError("Out-of-order timestamps are not allowed")
+    ohlc = out[["open", "high", "low", "close"]]
+    if not np.isfinite(ohlc.to_numpy(dtype=float)).all():
+        raise ValueError("OHLC values must be finite")
+    out = out.reset_index(drop=True)
     if len(out) < 250:
         raise ValueError("At least 250 chronological bars are required for walk-forward testing")
     if (out[["open", "high", "low", "close"]] <= 0).any().any():
         raise ValueError("OHLC prices must be positive")
+    if (out["high"] < out["low"]).any():
+        raise ValueError("high below low")
     return out
 
 
@@ -195,6 +241,8 @@ def evaluate_gate(row: pd.Series, ai_signal: str, confidence: float,
 
 def regime_allows_entry(row: pd.Series, direction: str, confidence: float, config: Dict[str, Any]) -> bool:
     """Mirror the live bot's trend-breakout gate for reproducible backtests."""
+    if config.get("strategy_module_evaluation"):
+        return True
     # Older callers may pass a minimal legacy config. Keep those simulations
     # behavior-compatible; run_walk_forward merges DEFAULT_CONFIG and therefore
     # enables the regime gate for the current strategy by default.
@@ -268,6 +316,10 @@ def _trade_metrics(trades: List[Trade], initial_balance: float, risk_per_trade: 
             "trades": 0, "net_pips": 0.0, "net_return_pct": 0.0,
             "win_rate_pct": 0.0, "profit_factor": 0.0, "expectancy_r": 0.0,
             "max_drawdown_pct": 0.0, "ending_balance": initial_balance,
+            "trades_per_day": 0.0,
+            "average_cost_fraction_of_stop": 0.0,
+            "break_even_win_rate": {"1R": 0.0, "1.5R": 0.0, "2R": 0.0},
+            "sharpe": {"status": "unavailable", "value": None, "reason": "empty trades"},
         }
     balance = float(initial_balance)
     equity = [balance]
@@ -281,6 +333,16 @@ def _trade_metrics(trades: List[Trade], initial_balance: float, risk_per_trade: 
         else:
             gross_loss += abs(pnl_cash)
     wins = sum(t.pnl_pips > 0 for t in trades)
+    try:
+        first = pd.Timestamp(trades[0].entry_time)
+        last = pd.Timestamp(trades[-1].exit_time)
+        calendar_days = max(1.0, (last - first).total_seconds() / 86400.0)
+        trades_per_day = len(trades) / calendar_days
+    except Exception:
+        trades_per_day = 0.0
+    average_cost_fraction = float(np.mean([getattr(t, "cost_fraction_of_stop", 0.0) for t in trades]))
+    average_cost_in_r = average_cost_fraction
+    sharpe = sharpe_status([float(trade.pnl_r) for trade in trades])
     return {
         "trades": len(trades),
         "net_pips": round(sum(t.pnl_pips for t in trades), 4),
@@ -290,6 +352,14 @@ def _trade_metrics(trades: List[Trade], initial_balance: float, risk_per_trade: 
         "expectancy_r": round(sum(t.pnl_r for t in trades) / len(trades), 6),
         "max_drawdown_pct": round(_max_drawdown(equity), 4),
         "ending_balance": round(balance, 2),
+        "trades_per_day": round(trades_per_day, 4),
+        "average_cost_fraction_of_stop": round(average_cost_fraction, 6),
+        "break_even_win_rate": {
+            "1R": round(break_even_win_rate(1.0, average_cost_in_r), 6),
+            "1.5R": round(break_even_win_rate(1.5, average_cost_in_r), 6),
+            "2R": round(break_even_win_rate(2.0, average_cost_in_r), 6),
+        },
+        "sharpe": sharpe,
     }
 
 
@@ -327,6 +397,17 @@ def simulate_trades(
     pip = _pip_size(symbol, config.get("pip_size"))
     spread = float(config["spread_cost_pips_estimate"]) * pip
     slippage = float(config.get("slippage_pips", 0.0)) * pip
+    fill_mode = str(config.get("fill_mode", "conservative")).lower()
+    cost_model = CostModel(
+        spread_pips=float(config["spread_cost_pips_estimate"]),
+        slippage_pips=float(config.get("slippage_pips", 0.0)),
+        rollover_spread_multiplier=float(config.get("rollover_spread_multiplier", 2.0)),
+        spread_widening_pips=float(config.get("quiet_session_spread_pips", 0.0)),
+        commission_pips_round_trip=float(config.get("commission_pips_round_trip", 0.0)),
+        swap_long_pips_per_day=float(config.get("swap_long_pips_per_day", 0.0)),
+        swap_short_pips_per_day=float(config.get("swap_short_pips_per_day", 0.0)),
+        pip_size=pip,
+    )
     min_conf = float(config["min_confidence"])
     half_spread = spread / 2.0
     entry_cost = half_spread + slippage
@@ -338,6 +419,7 @@ def simulate_trades(
     enable_trailing = bool(config.get("enable_trailing_sl", True))
     trail_activation_atr = float(config.get("trailing_sl_activation_atr", 1.0))
     trail_distance_atr = float(config.get("trailing_sl_distance_atr", 1.0))
+    time_stop_bars = max(0, int(config.get("time_stop_bars", 0)))
 
     trades: List[Trade] = []
     equity = float(config.get("initial_balance", 10_000.0))
@@ -353,9 +435,37 @@ def simulate_trades(
         if not regime_allows_entry(signal, direction, conf, config):
             i += 1
             continue
+        if not regime_filter_allows(signal, config):
+            i += 1
+            continue
+        if config.get("enable_spread_gate", False):
+            base_spread = float(config["spread_cost_pips_estimate"]) * pip
+            expected_move = float(signal["atr"]) * float(signal["close"]) * float(config["atr_tp_multiplier"])
+            if not spread_gate_allows(base_spread, expected_move, config):
+                i += 1
+                continue
+        if config.get("enable_rollover_blackout", False):
+            signal_ts = pd.Timestamp(signal["time"])
+            if signal_ts.hour in (21, 22, 23, 0):
+                i += 1
+                continue
+        if config.get("enable_news_blackout", False) and not news_blackout_allows(config):
+            i += 1
+            continue
+        if config.get("enable_session_filter", False):
+            signal_ts = pd.Timestamp(signal["time"])
+            broker_hour = int(broker_time(signal_ts, str(config.get("broker_timezone", "UTC"))).hour)
+            allowed = config.get("session_windows", [])
+            if allowed and not any(int(start) <= broker_hour < int(end) for start, end in allowed):
+                i += 1
+                continue
         drawdown = max(0.0, (peak_equity - equity) / peak_equity) if peak_equity > 0 else 0.0
         risk_multiplier = risk_multiplier_for_drawdown(drawdown, config)
-        entry_idx = i + 1
+        latency = max(0, int(config.get("entry_latency_bars", 0)))
+        entry_idx = i + 1 + latency
+        if entry_idx >= len(test):
+            i += 1
+            continue
         entry_bar = test.iloc[entry_idx]
         # feature_pipeline stores ATR as a fraction of price; live uses absolute ATR.
         atr = float(signal["atr"]) * float(signal["close"])
@@ -364,9 +474,26 @@ def simulate_trades(
             continue
         is_buy = direction == "BUY"
         raw_entry = float(entry_bar["open"])
-        entry = raw_entry + entry_cost if is_buy else raw_entry - entry_cost
-        sl_dist = atr * float(config["atr_sl_multiplier"])
-        tp_dist = atr * float(config["atr_tp_multiplier"])
+        if "ask" in entry_bar and "bid" in entry_bar:
+            entry = float(entry_bar["ask"]) if is_buy else float(entry_bar["bid"])
+            entry_spread = max(float(entry_bar["ask"]) - float(entry_bar["bid"]), 0.0)
+        else:
+            entry_ts = pd.Timestamp(entry_bar["time"])
+            hour = entry_ts.hour if hasattr(entry_ts, "hour") else 12
+            rollover = hour in (21, 22, 23)
+            quiet = hour < 7
+            entry_spread = cost_model.effective_spread_pips(rollover, quiet) * pip
+            entry = cost_model.fill_entry(
+                raw_entry,
+                direction,
+                rollover=rollover,
+                quiet_session=quiet,
+                fill_mode=fill_mode,
+            )
+        module_stop = float(signal.get("module_stop_distance", np.nan))
+        module_target = float(signal.get("module_target_distance", np.nan))
+        sl_dist = module_stop if math.isfinite(module_stop) and module_stop > 0 else atr * float(config["atr_sl_multiplier"])
+        tp_dist = module_target if math.isfinite(module_target) and module_target > 0 else atr * float(config["atr_tp_multiplier"])
         stop = entry - sl_dist if is_buy else entry + sl_dist
         initial_stop = stop
         target = entry + tp_dist if is_buy else entry - tp_dist
@@ -383,10 +510,15 @@ def simulate_trades(
         for j in range(entry_idx, len(test)):
             bar = test.iloc[j]
             high, low, close = float(bar["high"]), float(bar["low"]), float(bar["close"])
-            stop_hit = low <= stop + eps if is_buy else high >= stop - eps
+            bar_ts = pd.Timestamp(bar["time"])
+            rollover = bar_ts.hour in (21, 22, 23)
+            spread_for_bar = cost_model.effective_spread_pips(rollover=rollover) * pip
+            quoted_side = low if is_buy else high
+            stop_hit = is_stop_triggered(direction, stop, quoted_side, spread_for_bar)
             if stop_hit:
                 exit_idx = j
-                exit_price = stop - exit_cost if is_buy else stop + exit_cost
+                gap_fill = None
+                exit_price = cost_model.fill_stop(stop, direction, rollover=rollover, gap_fill=gap_fill)
                 if abs(stop - initial_stop) <= 1e-12:
                     exit_reason = "stop"
                 elif abs(stop - entry) <= 1e-9:
@@ -400,7 +532,7 @@ def simulate_trades(
                 reached = high >= trigger - eps if is_buy else low <= trigger + eps
                 if reached:
                     partial_fraction = partial_ratio
-                    partial_price = trigger - exit_cost if is_buy else trigger + exit_cost
+                    partial_price = cost_model.fill_target(trigger, direction, rollover=rollover)
             # Trailing stop update from this bar's favourable extreme.
             if enable_trailing:
                 if is_buy and high - entry >= trail_activation - eps:
@@ -415,13 +547,20 @@ def simulate_trades(
             target_hit = high >= target - eps if is_buy else low <= target + eps
             if target_hit:
                 exit_idx = j
-                exit_price = target
+                exit_price = cost_model.fill_target(target, direction, rollover=rollover)
                 exit_reason = "target"
+                break
+            if time_stop_bars > 0 and j - entry_idx >= time_stop_bars - 1:
+                exit_idx = j
+                exit_price = cost_model.fill_target(close, direction, rollover=rollover)
+                exit_reason = "time_stop"
                 break
         if exit_idx is None:
             exit_idx = len(test) - 1
             last_close = float(test.iloc[exit_idx]["close"])
-            exit_price = last_close - exit_cost if is_buy else last_close + exit_cost
+            bar_ts = pd.Timestamp(test.iloc[exit_idx]["time"])
+            rollover = bar_ts.hour in (21, 22, 23)
+            exit_price = cost_model.fill_target(last_close, direction, rollover=rollover)
             exit_reason = "end_of_data"
 
         remainder = 1.0 - partial_fraction
@@ -432,8 +571,27 @@ def simulate_trades(
             partial_leg = entry - partial_price
             final_leg = entry - exit_price
         total_pnl_price = partial_fraction * partial_leg + remainder * final_leg
+        entry_ts = pd.Timestamp(test.iloc[entry_idx]["time"])
+        exit_ts = pd.Timestamp(test.iloc[exit_idx]["time"])
+        hold_days = max(0.0, (exit_ts - entry_ts).total_seconds() / 86400.0)
+        charge = swap_charge(
+            entry_time=str(entry_ts),
+            exit_time=str(exit_ts),
+            direction=direction,
+            long_swap_pips=float(config.get("swap_long_pips_per_day", 0.0) or 0.0),
+            short_swap_pips=float(config.get("swap_short_pips_per_day", 0.0) or 0.0),
+            pip_size=pip,
+            broker_timezone=str(config.get("broker_timezone", "UTC")),
+        )
+        swap_price = float(charge["swap_price"])
+        commission_price = cost_model.commission_round_trip_price()
+        spread_cost_price = entry_spread + cost_model.spread_price
+        round_trip_cost_price = spread_cost_price + commission_price + abs(swap_price)
+        total_pnl_price -= round_trip_cost_price
         pnl_pips = total_pnl_price / pip
         pnl_r = total_pnl_price / sl_dist if sl_dist else 0.0
+        cost_pips = round_trip_cost_price / pip
+        cost_fraction = cost_fraction_of_stop(round_trip_cost_price, sl_dist)
         trades.append(Trade(
             entry_time=str(test.iloc[entry_idx]["time"]), exit_time=str(test.iloc[exit_idx]["time"]),
             direction=direction, entry=round(entry, 8), exit=round(exit_price, 8),
@@ -441,6 +599,12 @@ def simulate_trades(
             pnl_r=round(pnl_r, 6), exit_reason=exit_reason, confidence=round(conf, 6),
             risk_multiplier=round(risk_multiplier, 6),
             partial_price=round(partial_price, 8), partial_fraction=round(partial_fraction, 6),
+            cost_pips=round(cost_pips, 4),
+            cost_fraction_of_stop=round(cost_fraction, 6),
+            spread_pips=round((entry_spread + cost_model.spread_price) / pip, 4),
+            slippage_pips=round((2.0 * slippage) / pip, 4),
+            commission_pips=round(commission_price / pip, 4),
+            swap_pips=round(swap_price / pip, 4),
         ))
         equity += pnl_r * equity * float(config.get("risk_per_trade", 0.01)) * risk_multiplier
         peak_equity = max(peak_equity, equity)
@@ -472,12 +636,21 @@ def _prepare_work(df: pd.DataFrame, symbol: str, cfg: Dict[str, Any],
         raw, cfg["timeframe"], cfg["mtf_confirmation_timeframe"],
         config=cfg, htf_df=_prepare_htf(htf_df),
     )
+    work = add_regime_columns(work)
+    work = add_context_features(work, owned_data={symbol: work})
     work["target"] = create_target(
         work, int(cfg["horizon"]), None,
         float(cfg["label_atr_multiplier"]), float(cfg["spread_cost_pips_estimate"]),
         symbol, cfg.get("pip_size"),
     )
     model_features = feature_names(cfg["timeframe"])
+    context_features = cfg.get("context_features")
+    if context_features is not None:
+        allowed = set(context_features)
+        model_features = [name for name in model_features if name not in {"htf_trend", "htf_ema_gap", "htf_return"} or name in allowed]
+        for name in ("currency_strength", "usd_index_proxy", "cross_asset_correlation"):
+            if name in allowed:
+                model_features.append(name)
     work = work.dropna(subset=model_features + ["target"]).reset_index(drop=True)
     return work, model_features
 
@@ -543,8 +716,292 @@ def run_walk_forward(df: pd.DataFrame, symbol: str = "EURUSD",
     }
 
 
+def evaluate_strategy_modules(df: pd.DataFrame, symbol: str = "EURUSD",
+                              config: Optional[Dict[str, Any]] = None,
+                              htf_df: Optional[pd.DataFrame] = None,
+                              cost_multipliers: Iterable[float] = (1.0, 2.0, 3.0),
+                              module_names: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+    """Evaluate canonical modules alone through the existing walk-forward folds."""
+    from strategy_modules import available_modules, run_module
+
+    cfg = _resolve_config(config)
+    cfg["strategy_module_evaluation"] = True
+    work, model_features = _prepare_work(df, symbol, cfg, htf_df)
+    names = list(module_names or available_modules())
+    multipliers = [float(m) for m in cost_multipliers]
+    modules_report: Dict[str, Any] = {}
+    for name in names:
+        module_output = run_module(name, work)
+        module_work = work.copy()
+        module_work["module_direction"] = module_output["direction"].to_numpy()
+        module_work["module_stop_distance"] = module_output["stop_distance"].to_numpy()
+        module_work["module_target_distance"] = module_output["target_distance"].to_numpy()
+        levels: Dict[str, Any] = {}
+        for m in multipliers:
+            label = _cost_label(m)
+            levels[label] = {"aggregate": {}, "folds": []}
+        folds_for_level = {label: [] for label in levels}
+        fold_count = 0
+        for fold_num, train, test, pred, probs, f1 in _iter_walk_forward_folds(module_work, model_features, cfg):
+            fold_count += 1
+            test_module = test[["module_direction", "module_stop_distance", "module_target_distance"]]
+            directions = test_module["module_direction"].to_numpy(dtype=int)
+            predictions = np.where(directions > 0, 2, np.where(directions < 0, 0, 1))
+            confidence = np.ones(len(test))
+            test_with_modules = test.copy()
+            test_with_modules["module_stop_distance"] = test_module["module_stop_distance"].to_numpy()
+            test_with_modules["module_target_distance"] = test_module["module_target_distance"].to_numpy()
+            for m in multipliers:
+                label = _cost_label(m)
+                mcfg = dict(cfg)
+                mcfg["spread_cost_pips_estimate"] = float(cfg["spread_cost_pips_estimate"]) * m
+                mcfg["slippage_pips"] = float(cfg.get("slippage_pips", 0.0)) * m
+                mcfg["strategy_module_evaluation"] = True
+                trades = simulate_trades(test_with_modules, predictions, confidence, mcfg, symbol)
+                metrics = _trade_metrics(trades, float(cfg["initial_balance"]), float(cfg["risk_per_trade"]))
+                folds_for_level[label].extend(trades)
+                levels[label]["folds"].append({
+                    "fold": fold_num,
+                    "trades": metrics["trades"],
+                    "profit_factor": metrics["profit_factor"],
+                    "expectancy_r": metrics["expectancy_r"],
+                    "win_rate_pct": metrics["win_rate_pct"],
+                    "break_even_win_rate": metrics["break_even_win_rate"],
+                })
+        for label in levels:
+            levels[label]["aggregate"] = _trade_metrics(
+                folds_for_level[label], float(cfg["initial_balance"]), float(cfg["risk_per_trade"])
+            )
+        modules_report[name] = {"fold_count": fold_count, "levels": levels}
+    return {
+        "symbol": symbol,
+        "variants_tested": len(names),
+        "modules": modules_report,
+    }
+
+
 def _cost_label(multiplier: float) -> str:
     return f"{float(multiplier):g}x"
+
+
+def evaluate_context_ablation(df: pd.DataFrame, symbol: str = "EURUSD",
+                              config: Optional[Dict[str, Any]] = None,
+                              htf_df: Optional[pd.DataFrame] = None,
+                              cost_multipliers: Iterable[float] = (1.0, 2.0, 3.0)) -> Dict[str, Any]:
+    """Compare context features by removing or retaining them independently."""
+    cfg = _resolve_config(config)
+    variants = {
+        "baseline_no_context": [],
+        "htf_trend_only": ["htf_trend"],
+        "htf_gap_only": ["htf_ema_gap"],
+        "htf_return_only": ["htf_return"],
+        "currency_strength": ["currency_strength"],
+        "usd_index_proxy": ["usd_index_proxy"],
+        "all_context": [
+            "htf_trend", "htf_ema_gap", "htf_return",
+            "currency_strength", "usd_index_proxy",
+        ],
+    }
+    report: Dict[str, Any] = {"symbol": symbol, "variants_tested": len(variants), "variants": {}}
+    for name, features in variants.items():
+        variant_cfg = dict(cfg)
+        variant_cfg["context_features"] = features
+        result = run_cost_stress(
+            df, symbol, variant_cfg,
+            cost_multipliers=cost_multipliers,
+            htf_df=htf_df,
+        )
+        kept = set(features)
+        for feature in ("currency_strength", "usd_index_proxy"):
+            if feature in kept:
+                result["features"] = sorted(kept)
+        report["variants"][name] = {
+            "features": sorted(kept),
+            "levels": result["levels"],
+        }
+    return report
+
+
+def evaluate_ai_ablation(df: pd.DataFrame, symbol: str = "EURUSD",
+                         config: Optional[Dict[str, Any]] = None,
+                         htf_df: Optional[pd.DataFrame] = None,
+                         cost_multipliers: Iterable[float] = (1.0, 2.0, 3.0)) -> Dict[str, Any]:
+    """Compare strategy alone against the strategy plus AI confirmation."""
+    from model_labels import ai_filter_ablation
+
+    base = _resolve_config(config)
+    strategy_only = dict(base)
+    strategy_only["require_ai_confirmation"] = False
+    with_ai = dict(base)
+    with_ai["require_ai_confirmation"] = True
+    only = run_cost_stress(df, symbol, strategy_only, cost_multipliers, htf_df)
+    ai = run_cost_stress(df, symbol, with_ai, cost_multipliers, htf_df)
+    variants = {}
+    for label in (only["cost_multipliers"] if "cost_multipliers" in only else (1.0, 2.0, 3.0)):
+        key = _cost_label(float(label))
+        only_agg = only["levels"][key]["aggregate"]
+        ai_agg = ai["levels"][key]["aggregate"]
+        variants[key] = ai_filter_ablation(
+            {"trades": only_agg["trades"], "expectancy_r": only_agg["expectancy_r"]},
+            {"trades": ai_agg["trades"], "expectancy_r": ai_agg["expectancy_r"]},
+        )
+    return {
+        "symbol": symbol,
+        "strategy_only": only,
+        "strategy_plus_ai": ai,
+        "ablation": variants,
+    }
+
+
+def evaluate_exit_models(df: pd.DataFrame, symbol: str = "EURUSD",
+                         config: Optional[Dict[str, Any]] = None,
+                         htf_df: Optional[pd.DataFrame] = None,
+                         cost_multipliers: Iterable[float] = (1.0, 2.0, 3.0)) -> Dict[str, Any]:
+    """Compare exit models under the same folds and cost multipliers."""
+    from exit_models import exit_parameter_variants
+
+    base = _resolve_config(config)
+    models = {
+        "fixed_rr": {
+            "atr_sl_multiplier": 1.5,
+            "atr_tp_multiplier": 2.0,
+            "enable_partial_close": False,
+            "enable_trailing_sl": False,
+            "time_stop_bars": 12,
+        },
+        "atr_scaled": {
+            "atr_sl_multiplier": 1.5,
+            "atr_tp_multiplier": 3.0,
+            "enable_partial_close": False,
+            "enable_trailing_sl": False,
+            "time_stop_bars": 12,
+        },
+        "time_stop": {
+            "atr_sl_multiplier": 1.5,
+            "atr_tp_multiplier": 3.0,
+            "enable_partial_close": False,
+            "enable_trailing_sl": False,
+            "time_stop_bars": 12,
+        },
+        "partial_breakeven": {
+            "atr_sl_multiplier": 1.5,
+            "atr_tp_multiplier": 2.0,
+            "enable_partial_close": True,
+            "partial_close_ratio": 0.5,
+            "partial_close_atr": 1.5,
+            "enable_trailing_sl": False,
+            "time_stop_bars": 12,
+        },
+        "trailing": {
+            "atr_sl_multiplier": 1.5,
+            "atr_tp_multiplier": 3.0,
+            "enable_partial_close": False,
+            "enable_trailing_sl": True,
+            "trailing_sl_activation_atr": 1.0,
+            "trailing_sl_distance_atr": 1.0,
+            "time_stop_bars": 12,
+        },
+        "channel_exit": {
+            "atr_sl_multiplier": 2.0,
+            "atr_tp_multiplier": 10.0,
+            "enable_partial_close": False,
+            "enable_trailing_sl": False,
+            "channel_exit_window": 10,
+            "time_stop_bars": 0,
+        },
+    }
+    report = {"symbol": symbol, "models": {}, "variants_tested": 0}
+    for name, overrides in models.items():
+        cfg = dict(base)
+        cfg.update(overrides)
+        result = run_cost_stress(
+            df, symbol, cfg,
+            cost_multipliers=cost_multipliers,
+            htf_df=htf_df,
+        )
+        sensitivity = {}
+        variants = exit_parameter_variants(overrides)
+        for variant_name, variant_overrides in variants.items():
+            if variant_name == "base":
+                continue
+            variant_cfg = dict(cfg)
+            variant_cfg.update(variant_overrides)
+            variant = run_cost_stress(
+                df, symbol, variant_cfg,
+                cost_multipliers=cost_multipliers,
+                htf_df=htf_df,
+            )
+            sensitivity[variant_name] = {
+                level: level_report["aggregate"]
+                for level, level_report in variant["levels"].items()
+            }
+        report["models"][name] = {
+            "base": result["levels"],
+            "sensitivity": sensitivity,
+        }
+        report["variants_tested"] += 3
+    return report
+
+
+def evaluate_robustness(df: pd.DataFrame, symbol: str = "EURUSD",
+                        config: Optional[Dict[str, Any]] = None,
+                        htf_df: Optional[pd.DataFrame] = None,
+                        cost_multiplier: float = 2.0,
+                        simulations: int = 1000) -> Dict[str, Any]:
+    """Parameter surface plus trade-order and cost resampling."""
+    from robustness import monte_carlo_trade_resampling, parameter_surface, stable_across_surface
+
+    base = _resolve_config(config)
+    surface = parameter_surface(
+        base={"atr_sl": float(base["atr_sl_multiplier"]),
+              "atr_tp": float(base["atr_tp_multiplier"])},
+        steps={
+            "atr_sl": (
+                0.8 * float(base["atr_sl_multiplier"]),
+                float(base["atr_sl_multiplier"]),
+                1.2 * float(base["atr_sl_multiplier"]),
+            ),
+            "atr_tp": (
+                0.8 * float(base["atr_tp_multiplier"]),
+                float(base["atr_tp_multiplier"]),
+                1.2 * float(base["atr_tp_multiplier"]),
+            ),
+        },
+    )
+    surface_results = []
+    trade_returns = []
+    for row in surface:
+        cfg = dict(base)
+        cfg["atr_sl_multiplier"] = row["atr_sl"]
+        cfg["atr_tp_multiplier"] = row["atr_tp"]
+        result = run_cost_stress(
+            df, symbol, cfg,
+            cost_multipliers=(cost_multiplier,),
+            htf_df=htf_df,
+        )
+        label = _cost_label(cost_multiplier)
+        aggregate = result["levels"][label]["aggregate"]
+        row_result = dict(row)
+        row_result["expectancy_r"] = aggregate["expectancy_r"]
+        row_result["profit_factor"] = aggregate["profit_factor"]
+        row_result["max_drawdown_pct"] = aggregate["max_drawdown_pct"]
+        surface_results.append(row_result)
+        for trade in result["trades_by_cost"].get(label, []):
+            trade_returns.append(trade["pnl_r"])
+    monte_carlo = monte_carlo_trade_resampling(
+        trade_returns,
+        simulations=simulations,
+        ruin_fraction=float(base.get("monte_carlo_ruin_fraction", 0.20)),
+        seed=int(base.get("monte_carlo_seed", 42)),
+        cost_multipliers=(1.0, 2.0, 3.0),
+    )
+    return {
+        "symbol": symbol,
+        "cost_multiplier": cost_multiplier,
+        "parameter_surface": surface_results,
+        "stable_across_surface": stable_across_surface(surface_results),
+        "monte_carlo": monte_carlo,
+    }
 
 
 def run_cost_stress(df: pd.DataFrame, symbol: str = "EURUSD",
@@ -610,6 +1067,7 @@ def run_cost_stress(df: pd.DataFrame, symbol: str = "EURUSD",
         },
         "cost_multipliers": multipliers,
         "levels": levels,
+        "trades_by_cost": {label: [asdict(t) for t in trades] for label, trades in trades_by_level.items()},
     }
 
 

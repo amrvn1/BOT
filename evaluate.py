@@ -19,7 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from backtester import load_ohlcv_csv, run_cost_stress
+from backtester import evaluate_strategy_modules, load_ohlcv_csv, run_cost_stress
+from session_analysis import describe_trade_sessions
 
 
 def _parse_symbols(symbols: Optional[Sequence[str]]) -> Optional[List[str]]:
@@ -107,6 +108,10 @@ def run_evaluation(
             "dates": dates,
             "rows_evaluated": result["rows_evaluated"],
             "levels": result["levels"],
+            "session_tables": {
+                label: describe_trade_sessions(trades, cfg.get("broker_timezone", "UTC")).to_dict("records")
+                for label, trades in result["trades_by_cost"].items()
+            },
         }
         for label, level in result["levels"].items():
             agg = level["aggregate"]
@@ -118,6 +123,10 @@ def run_evaluation(
                 "effective_spread_pips": level["effective_costs"]["spread_cost_pips_estimate"],
                 "effective_slippage_pips": level["effective_costs"]["slippage_pips"],
                 "trades": agg["trades"],
+                "win_rate_pct": agg["win_rate_pct"],
+                "trades_per_day": agg["trades_per_day"],
+                "average_cost_fraction_of_stop": agg["average_cost_fraction_of_stop"],
+                "break_even_win_rate": agg["break_even_win_rate"],
                 "profit_factor": agg["profit_factor"],
                 "expectancy_r": agg["expectancy_r"],
                 "max_drawdown_pct": agg["max_drawdown_pct"],
@@ -191,6 +200,8 @@ def main() -> None:
     parser.add_argument("--symbols", default=None, help="Comma-separated symbols (default: all found)")
     parser.add_argument("--costs", default="1,2,3", help="Comma-separated cost multipliers")
     parser.add_argument("--output", default="reports/increment5_evaluation.json")
+    parser.add_argument("--modules", action="store_true",
+                        help="Also evaluate canonical strategy modules separately")
     args = parser.parse_args()
 
     config: Dict[str, Any] = {}
@@ -204,6 +215,20 @@ def main() -> None:
         args.data_dir, config=config, symbols=symbols,
         cost_multipliers=multipliers, output=args.output,
     )
+    if args.modules:
+        module_reports = {}
+        root = Path(args.data_dir)
+        for symbol, path in discover_symbols(root, timeframe=str(config.get("timeframe", "M15")), symbols=symbols).items():
+            df = load_ohlcv_csv(path)
+            htf_path = _find_htf_file(root, symbol, str(config.get("mtf_confirmation_timeframe", "H1")))
+            htf_df = load_ohlcv_csv(htf_path) if htf_path is not None else None
+            module_reports[symbol] = evaluate_strategy_modules(
+                df, symbol, config, htf_df, cost_multipliers=multipliers
+            )
+        module_path = Path(args.output).with_name("increment4_strategy_modules.json")
+        module_path.parent.mkdir(parents=True, exist_ok=True)
+        module_path.write_text(json.dumps(module_reports, indent=2), encoding="utf-8")
+        print(f"\nSaved module table: {module_path}")
     print_report(report)
     print(f"\nSaved: {args.output}")
 

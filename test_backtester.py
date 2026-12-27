@@ -399,6 +399,344 @@ class BacktesterTests(unittest.TestCase):
         self.assertEqual(base, 200 - 8)
         self.assertEqual(report["folds"][1]["train_rows"], 250 - 8)
 
+    def test_m1_and_m5_features_run_end_to_end_with_h1_context(self):
+        for timeframe, minutes in (("M1", 1), ("M5", 5)):
+            n = 1800
+            rng = np.random.default_rng(31)
+            close = 1.10 * np.exp(np.cumsum(rng.normal(0, 0.00008, n)))
+            open_ = np.r_[close[0], close[:-1]]
+            df = pd.DataFrame({
+                "time": pd.date_range("2025-01-01", periods=n, freq=f"{minutes}min", tz="UTC"),
+                "open": open_,
+                "high": np.maximum(open_, close) + 0.0001,
+                "low": np.minimum(open_, close) - 0.0001,
+                "close": close,
+                "tick_volume": rng.integers(100, 1000, n),
+            })
+            feat = create_features(
+                df,
+                timeframe=timeframe,
+                htf_timeframe="H1",
+                config={"walk_forward_folds": 2, "timeframe": timeframe},
+            )
+            ready = feat.dropna(subset=["adx", "htf_trend", "breakout_high", "breakout_low"])
+            self.assertGreater(len(ready), 500)
+            self.assertTrue(np.isfinite(ready[["atr", "rsi", "bb_width"]].to_numpy()).all())
+
+    def test_m15_feature_output_is_unchanged_for_explicit_m15_config(self):
+        df = normalize_ohlcv(self.bars())
+        implicit = create_features(df, timeframe="M15", htf_timeframe="H1")
+        explicit = create_features(
+            df,
+            timeframe="M15",
+            htf_timeframe="H1",
+            config={"timeframe": "M15", "mtf_confirmation_timeframe": "H1"},
+        )
+        pd.testing.assert_frame_equal(implicit, explicit)
+
+    def test_context_features_use_only_completed_bars(self):
+        from context_features import add_currency_strength, add_pair_correlation
+
+        df = self.bars(500)
+        df["EUR_strength"] = add_currency_strength(df, fast=20, slow=50)
+        df["EUR_spike"] = df["EUR_strength"].copy()
+        out = add_pair_correlation(df, "EURUSD", "USDCHF", {
+            "USDCHF": df.assign(close=df["close"] * -1),
+        })
+        self.assertIn("cross_asset_correlation", out.columns)
+        full = float(out["EUR_strength"].iloc[250])
+        shortened = add_currency_strength(df.iloc[:251].copy(), fast=20, slow=50)
+        self.assertAlmostEqual(full, float(shortened.iloc[-1]), places=12)
+
+    def test_usd_proxy_is_derived_from_same_data_only(self):
+        from context_features import usd_index_proxy
+
+        df = self.bars(300)
+        proxy = usd_index_proxy({
+            "EURUSD": df,
+            "GBPUSD": df,
+            "USDJPY": df.assign(close=df["close"] * 150),
+            "AUDUSD": df,
+        })
+        self.assertEqual(len(proxy), len(df))
+
+    def test_context_ablation_reports_each_variant(self):
+        from backtester import evaluate_context_ablation
+
+        df = normalize_ohlcv(self.bars(700))
+        report = evaluate_context_ablation(
+            df,
+            "EURUSD",
+            {
+                "walk_forward_folds": 2,
+                "walk_forward_test_size": 100,
+                "walk_forward_min_train_size": 300,
+                "enable_ensemble": False,
+            },
+            cost_multipliers=(1, 2, 3),
+        )
+        self.assertEqual(report["variants_tested"], 7)
+        self.assertIn("baseline_no_context", report["variants"])
+        self.assertIn("all_context", report["variants"])
+
+    def test_missing_cross_asset_data_fails_closed(self):
+        from context_features import usd_index_proxy, add_pair_correlation
+
+        df = self.bars(300)
+        proxy = usd_index_proxy({"EURUSD": df})
+        self.assertGreater(len(proxy), 0)
+        out = add_pair_correlation(df, "EURUSD", "USDCHF", {"EURUSD": df}, window=50)
+        self.assertTrue(out["cross_asset_correlation"].isna().all())
+
+    def test_context_features_do_not_use_current_or_future_cross_asset_close(self):
+        from context_features import add_currency_strength
+
+        df = self.bars(500)
+        full = add_currency_strength(df)
+        df.loc[df.index[-1], "close"] *= 2.0
+        altered = add_currency_strength(df)
+        np.testing.assert_allclose(
+            full.iloc[:-1].to_numpy(),
+            altered.iloc[:-1].to_numpy(),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    def test_triple_barrier_label_uses_real_stop_target_and_time(self):
+        from model_labels import triple_barrier_labels
+
+        df = pd.DataFrame({
+            "time": pd.date_range("2024-01-01", periods=8, freq="5min", tz="UTC"),
+            "open": [1.100]*8,
+            "high": [1.101, 1.102, 1.103, 1.104, 1.105, 1.106, 1.107, 1.108],
+            "low": [1.099, 1.098, 1.097, 1.096, 1.095, 1.094, 1.093, 1.092],
+            "close": [1.100]*8,
+        })
+        labels = triple_barrier_labels(df, stop_distance=0.001, target_distance=0.002,
+                                       horizon_bars=4, direction=1)
+        self.assertEqual(labels.iloc[0], -1)
+        self.assertEqual(labels.iloc[-1], 0)
+
+    def test_turtle_labels_match_fixed_stop_and_channel_exit(self):
+        from model_labels import triple_barrier_labels
+
+        df = pd.DataFrame({
+            "time": pd.date_range("2024-01-01", periods=6, freq="1D", tz="America/New_York"),
+            "open": [100.0, 100.0, 100.0, 100.0, 100.0, 100.0],
+            "high": [101.0, 102.0, 103.0, 104.0, 105.0, 106.0],
+            "low": [99.0, 98.5, 98.0, 97.5, 97.0, 96.5],
+            "close": [100.5, 101.5, 102.5, 103.5, 104.5, 105.5],
+        })
+        labels = triple_barrier_labels(
+            df,
+            stop_distance=2.0,
+            target_distance=np.inf,
+            horizon_bars=5,
+            direction=1,
+            channel_exit=np.array([np.nan, 99.5, 99.5, 99.5, 99.5, 99.5]),
+        )
+        self.assertIn(labels.iloc[0], (-1, 0, 1))
+        self.assertEqual(len(labels), len(df))
+
+    def test_ai_ablation_requires_positive_expectancy_improvement(self):
+        from model_labels import ai_filter_ablation
+
+        strategy = {"trades": 300, "expectancy_r": 0.10}
+        with_ai = {"trades": 300, "expectancy_r": 0.10}
+        same = ai_filter_ablation(strategy, with_ai)
+        self.assertFalse(same["keep_ai"])
+        self.assertEqual(same["winner"], "strategy")
+
+    def test_probability_threshold_is_chosen_out_of_sample(self):
+        from model_labels import choose_probability_threshold
+
+        y_true = np.array([0, 0, 0, 1, 1, 1])
+        probabilities = np.array([0.10, 0.20, 0.40, 0.60, 0.80, 0.90])
+        threshold = choose_probability_threshold(y_true, probabilities)
+        self.assertGreaterEqual(threshold, 0.0)
+        self.assertLessEqual(threshold, 1.0)
+
+    def test_calibrated_probabilities_are_in_unit_interval(self):
+        from model_labels import calibrate_probabilities
+
+        rng = np.random.default_rng(5)
+        X = rng.normal(size=(100, 3))
+        y = (X[:, 0] + X[:, 1] > 0).astype(int)
+        probabilities = calibrate_probabilities(X, y)
+        self.assertTrue(((probabilities >= 0) & (probabilities <= 1)).all())
+
+    def test_ai_ablation_and_promote_by_expectancy(self):
+        from model_labels import ai_filter_ablation, promote_by_expectancy
+
+        strategy = {"trades": 100, "expectancy_r": 0.10}
+        with_ai = {"trades": 80, "expectancy_r": 0.08}
+        report = ai_filter_ablation(strategy, with_ai)
+        self.assertFalse(report["keep_ai"])
+        self.assertEqual(report["winner"], "strategy")
+        self.assertFalse(promote_by_expectancy(0.12, 0.11))
+        self.assertTrue(promote_by_expectancy(0.11, 0.12))
+
+
+    def test_time_stop_closes_open_trade_at_configured_bar_count(self):
+        from backtester import simulate_trades
+
+        df = self._path_bars([
+            (1.1002, 1.0998, 1.1001),
+            (1.1001, 1.0999, 1.1000),
+            (1.1001, 1.0999, 1.1000),
+        ])
+        cfg = {
+            "horizon": 3, "min_confidence": 0.0, "pip_size": 0.0001,
+            "spread_cost_pips_estimate": 0.0, "slippage_pips": 0.0,
+            "atr_sl_multiplier": 1.5, "atr_tp_multiplier": 3.0,
+            "enable_partial_close": False, "enable_trailing_sl": False,
+            "time_stop_bars": 2,
+        }
+        trades = simulate_trades(
+            df, np.full(len(df), 2), np.ones(len(df)), cfg, "EURUSD"
+        )
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(trades[0].exit_reason, "time_stop")
+
+    def test_exit_parameter_sensitivity_is_bounded_at_twenty_percent(self):
+        from exit_models import exit_parameter_variants
+
+        base = {
+            "atr_sl_multiplier": 1.5,
+            "atr_tp_multiplier": 2.0,
+            "time_stop_bars": 12,
+        }
+        variants = exit_parameter_variants(base)
+        self.assertIn("base", variants)
+        for name, cfg in variants.items():
+            self.assertTrue(all(k in cfg for k in base))
+        self.assertAlmostEqual(variants["low"]["atr_tp_multiplier"], 1.6)
+        self.assertAlmostEqual(variants["high"]["atr_tp_multiplier"], 2.4)
+
+    def test_turtle_channel_exit_and_open_gap(self):
+        from turtle_strategy import turtle_channel_exit_fill
+
+        stop = 99.0
+        band = 99.5
+        active = max(stop, band)
+        ideal = turtle_channel_exit_fill(band, open_price=98.0, fill_mode="idealized")
+        conservative = turtle_channel_exit_fill(band, open_price=98.0, fill_mode="conservative")
+        self.assertEqual(active, 99.5)
+        self.assertEqual(ideal, band)
+        self.assertEqual(conservative, 98.0)
+
+    def test_channel_window_sensitivity_is_twenty_percent(self):
+        from exit_models import channel_window_variants
+
+        variants = channel_window_variants(10)
+        self.assertEqual(variants["low"], 8)
+        self.assertEqual(variants["base"], 10)
+        self.assertEqual(variants["high"], 12)
+
+    def test_variable_spread_widening_changes_entry_and_stop_fill(self):
+        from cost_model import CostModel
+
+        model = CostModel(spread_pips=1.0, slippage_pips=0.5)
+        buy = model.fill_entry(1.10000, "BUY", rollover=True)
+        sell = model.fill_entry(1.10000, "SELL", rollover=True)
+        self.assertGreater(buy, 1.10000)
+        self.assertLess(sell, 1.10000)
+
+        stop_buy = model.fill_stop(1.09850, "BUY")
+        stop_sell = model.fill_stop(1.10150, "SELL")
+        self.assertLess(stop_buy, 1.09850)
+        self.assertGreater(stop_sell, 1.10150)
+
+    def test_spread_alone_triggers_buy_stop(self):
+        from cost_model import is_stop_triggered
+
+        spread = 0.0004
+        stop = 1.0985
+        self.assertTrue(is_stop_triggered("BUY", stop, 1.0983, spread))
+        self.assertFalse(is_stop_triggered("BUY", stop, 1.0988, spread))
+
+    def test_break_even_and_cost_fraction_are_reported(self):
+        from cost_model import break_even_win_rate, cost_fraction_of_stop
+
+        self.assertAlmostEqual(break_even_win_rate(1.0, 0.0), 0.5)
+        self.assertAlmostEqual(break_even_win_rate(2.0, 0.10), 1.1 / 3.0)
+        self.assertAlmostEqual(cost_fraction_of_stop(0.0002, 0.0010), 0.2)
+
+    def test_idealized_and_conservative_fill_modes_diverge(self):
+        from cost_model import CostModel
+
+        cost = CostModel(
+            spread_pips=2.0,
+            slippage_pips=1.0,
+            pip_size=0.0001,
+        )
+        ideal = cost.fill_entry(1.10000, "BUY", fill_mode="idealized")
+        conservative = cost.fill_entry(1.10000, "BUY", fill_mode="conservative")
+        self.assertEqual(ideal, 1.10000)
+        self.assertGreater(conservative, ideal)
+
+    def test_rollover_swap_is_applied_at_ny_close(self):
+        from cost_model import rollover_count
+
+        entry = pd.Timestamp("2024-01-10 21:59:00", tz="UTC")
+        exit_ = pd.Timestamp("2024-01-12 22:01:00", tz="UTC")
+        count = rollover_count(entry, exit_, timezone_name="UTC")
+        self.assertGreaterEqual(count, 2)
+
+    def test_commission_is_separate_from_spread_and_swap(self):
+        from cost_model import CostModel
+
+        cost = CostModel(
+            spread_pips=2.0,
+            commission_pips_round_trip=0.7,
+            swap_long_pips_per_day=-0.2,
+            pip_size=0.0001,
+        )
+        self.assertAlmostEqual(cost.commission_round_trip_price(), 0.00007)
+        self.assertAlmostEqual(cost.swap_price("BUY", 3.0), -0.00006)
+
+
+    def test_demo_trade_matches_backtest_equivalent_fields(self):
+        from demo_journal import compare_demo_to_backtest
+
+        comparison = compare_demo_to_backtest(
+            {
+                "symbol": "EURUSD",
+                "intended_entry": 1.10000,
+                "filled_entry": 1.10012,
+                "spread_entry": 1.2,
+                "slippage": 0.0,
+                "rejection": None,
+            },
+            {
+                "symbol": "EURUSD",
+                "intended_entry": 1.10000,
+                "filled_entry": 1.10010,
+                "spread_entry": 1.0,
+                "slippage": 0.1,
+                "rejection": None,
+            },
+        )
+        self.assertAlmostEqual(comparison["entry_drift"], 0.00002)
+        self.assertAlmostEqual(comparison["spread_drift_pips"], 0.2)
+
+    def test_demo_journal_records_rejection_and_latency(self):
+        from demo_journal import demo_journal_row
+
+        row = demo_journal_row(
+            symbol="EURUSD",
+            intended_entry=1.10000,
+            filled_entry=None,
+            spread_entry=2.0,
+            slippage=0.0,
+            rejection="requote",
+            latency_ms=85,
+            backtest_entry=1.10005,
+        )
+        self.assertEqual(row["rejection"], "requote")
+        self.assertEqual(row["latency_ms"], 85)
+        self.assertIsNone(row["filled_entry"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -35,13 +35,13 @@ def _rates_to_frame(rates) -> pd.DataFrame:
     return df[COLUMNS]
 
 
-def export_symbol(mt5, symbol: str, out_dir: Path, tf_m15, tf_h1,
+def export_symbol(mt5, symbol: str, out_dir: Path, tf_base, tf_h1, base_suffix,
                   start: datetime, end: datetime) -> tuple[int, int]:
-    """Export M15 and H1 bars for one symbol. Return (m15_rows, h1_rows)."""
+    """Export base-timeframe and H1 bars for one symbol."""
     if not mt5.symbol_select(symbol, True):
         raise RuntimeError(f"Symbol {symbol} is not available in Market Watch")
     counts = []
-    for timeframe, suffix in ((tf_m15, "M15"), (tf_h1, "H1")):
+    for timeframe, suffix in ((tf_base, base_suffix), (tf_h1, "H1")):
         rates = mt5.copy_rates_range(symbol, timeframe, start, end)
         if rates is None or len(rates) == 0:
             err = mt5.last_error()
@@ -66,6 +66,8 @@ def main() -> int:
                         help="End date YYYY-MM-DD (default: now)")
     parser.add_argument("--symbols", default=DEFAULT_SYMBOLS,
                         help="Comma-separated MT5 symbol names")
+    parser.add_argument("--timeframe", choices=("M1", "M5", "M15", "M30"), default="M15",
+                        help="Base timeframe to export")
     args = parser.parse_args()
 
     if not 3 <= args.years <= 5:
@@ -91,12 +93,20 @@ def main() -> int:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    timeframe_map = {
+        "M1": mt5.TIMEFRAME_M1,
+        "M5": mt5.TIMEFRAME_M5,
+        "M15": mt5.TIMEFRAME_M15,
+        "M30": mt5.TIMEFRAME_M30,
+    }
+    base_suffix = args.timeframe.upper()
+    tf_base = timeframe_map[base_suffix]
     failed = []
     try:
         for symbol in _parse_symbols(args.symbols):
             try:
-                export_symbol(mt5, symbol, out_dir, mt5.TIMEFRAME_M15,
-                              mt5.TIMEFRAME_H1, start, end)
+                export_symbol(mt5, symbol, out_dir, tf_base,
+                              mt5.TIMEFRAME_H1, base_suffix, start, end)
             except RuntimeError as exc:
                 print(f"ERROR {symbol}: {exc}", file=sys.stderr)
                 failed.append(symbol)

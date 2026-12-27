@@ -17,7 +17,7 @@ import queue
 import sqlite3
 import threading
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, Iterable
 
 import MetaTrader5 as mt5
 import pandas as pd
@@ -49,6 +49,18 @@ from feature_pipeline import (
     feature_names, regime_strategy_signal,
 )
 from deriv_engine import DerivEngine
+from instrument import InstrumentInfo, MT5SymbolInfoProvider, calculate_position_size
+from execution_robustness import IncrementalBarCache, QuoteFreshness, live_spread_allowed
+from risk_layer import (
+    loss_limit_reached,
+    trade_count_limit_reached,
+    consecutive_loss_limit_reached,
+    currency_exposure_limit_reached,
+    total_risk_limit_reached,
+    kill_switch_reached,
+    leverage_limit_reached,
+    stop_out_distance_ok,
+)
 
 
 TIMEFRAME_MAP = {
@@ -133,10 +145,14 @@ class BotEngine:
     interfacing directly with MetaTrader5 and streaming events to the UI.
     """
 
-    def __init__(self, config: Optional[dict] = None, event_queue: Optional[queue.Queue] = None):
+    def __init__(self, config: Optional[dict] = None, event_queue: Optional[queue.Queue] = None,
+                 symbol_info_provider=None):
         self.cfg = dict(DEFAULT_SETTINGS)
         if config:
             self.cfg.update(config)
+        self.symbol_info_provider = (
+            symbol_info_provider or MT5SymbolInfoProvider(lambda symbol: mt5.symbol_info(symbol))
+        )
 
         # Enforce safety default on launch
         self.live_trading = False
@@ -148,6 +164,11 @@ class BotEngine:
         self.event_queue = event_queue or queue.Queue()
         self.lock = threading.RLock()
         self.worker_thread: Optional[threading.Thread] = None
+        self.bar_cache = IncrementalBarCache(max_bars=int(self.cfg.get("bars", 10000)))
+        self.quote_freshness = QuoteFreshness()
+        self._order_outcomes = []          # True = entry order failed
+        self._armed_this_session = False   # the kill switch only closes positions once armed
+        self._last_flatten_attempt = 0.0
 
         self.contexts: Dict[str, SymbolContext] = {}
         for s in self.cfg.get("symbols", ["EURUSD"]):
@@ -320,30 +341,38 @@ class BotEngine:
             self.broadcast_alert("▶ MT5 Bot Resumed.")
 
     def reset_daily_loss_guard(self) -> Tuple[bool, str]:
-        """Clear a tripped daily-loss guard and establish a new equity baseline.
+        """Clear any tripped risk guard (daily, weekly or kill switch) and re-baseline.
 
         This intentionally does not arm live trading or resume the engine.  Those
         remain separate operator decisions after a manual safety override.
         """
         with self.lock:
-            if not self.state.get("halted", False):
-                return False, "Daily loss guard is not currently halted."
+            if not self._halt_reason():
+                return False, "The risk guard is not currently halted."
 
             account = mt5.account_info()
             if account is None:
                 return False, "Cannot reset daily loss guard: account information is unavailable."
 
+            cleared = self._halt_reason()
             self.state["day"] = str(datetime.now().date())
             self.state["start_equity"] = account.equity
             self.state["halted"] = False
+            if self.state.get("week_halted"):
+                self.state["week_start_equity"] = account.equity
+                self.state["week_halted"] = False
+            if self.state.get("kill_switch"):
+                self.state["peak_equity"] = account.equity
+                self.state["kill_switch"] = None
+                self._order_outcomes.clear()
             self._save_state()
             msg = (
-                "⚠️ Daily loss guard manually reset. "
+                f"⚠️ Risk guard manually reset ({cleared}). "
                 f"New equity baseline: ${account.equity:,.2f}. Live Trading remains OFF."
             )
             self._log(msg, "WARN")
             self.broadcast_alert(msg)
-            return True, "Daily loss guard reset. Live Trading remains OFF."
+            return True, "Risk guard reset. Live Trading remains OFF."
 
     def set_live(self, enabled: bool) -> Tuple[bool, str]:
         """
@@ -365,6 +394,7 @@ class BotEngine:
                 return False, msg
 
             self.live_trading = True
+            self._armed_this_session = True
             msg = "🚨 LIVE TRADING ARMED! REAL ORDERS WILL BE SENT TO BROKER."
             self._log(msg, "WARN")
             self.broadcast_alert(msg)
@@ -392,8 +422,8 @@ class BotEngine:
         if not self.cfg.get("symbols"):
             issues.append("No currency pairs/symbols configured")
 
-        if self.state.get("halted", False):
-            issues.append("Daily loss limit has been tripped for today")
+        if self._halt_reason():
+            issues.append(f"Risk guard tripped: {self._halt_reason()}")
 
         return (len(issues) == 0), issues
 
@@ -544,7 +574,13 @@ class BotEngine:
             return None
         df = pd.DataFrame(rates)
         df["time"] = pd.to_datetime(df["time"], unit="s")
-        return df.iloc[:-1].reset_index(drop=True)
+        bars = df.iloc[:-1].reset_index(drop=True)
+        tf_name = str(tf_name or self.cfg["timeframe"]).upper()
+        dict_bars = bars.to_dict("records")
+        cached = self.bar_cache.update(symbol, tf_name, dict_bars)
+        if len(cached) >= 100:
+            return pd.DataFrame(cached)
+        return bars
 
     def _htf_history_count(
         self,
@@ -810,6 +846,8 @@ class BotEngine:
             self.state["day"] = today
             self.state["start_equity"] = account.equity
             self.state["halted"] = False
+            self.state["trades_today"] = 0
+            self.state["streak_needs_baseline"] = True
             self._save_state()
             self._log(f"📅 New trading day initialized. Base equity: ${account.equity:,.2f}", "INFO")
         else:
@@ -826,6 +864,182 @@ class BotEngine:
                     if self.live_trading:
                         self.set_live(False)
                         self._emit("auto_off", reason="Daily loss limit exceeded")
+
+        self._check_weekly_loss(account)
+        self._check_kill_switch(account)
+        self._sync_closed_trades()
+
+    def _halt_reason(self) -> str:
+        """Which latched guard is blocking entries, or "" if none."""
+        if self.state.get("kill_switch"):
+            return f"kill switch: {self.state['kill_switch']}"
+        if self.state.get("week_halted"):
+            return "weekly loss limit reached"
+        if self.state.get("halted"):
+            return "daily loss limit reached"
+        return ""
+
+    def _disarm(self, reason: str):
+        self._log(f"🛑 {reason}. New trades halted!", "ERROR")
+        self.broadcast_alert(f"🛑 {reason}. New trades halted!")
+        if self.live_trading:
+            self.set_live(False)
+            self._emit("auto_off", reason=reason)
+
+    def _check_weekly_loss(self, account):
+        week = "{}-W{:02d}".format(*datetime.now().isocalendar()[:2])
+        if self.state.get("week") != week:
+            self.state.update(week=week, week_start_equity=account.equity, week_halted=False)
+            self._save_state()
+            return
+        limit = float(self.cfg.get("max_weekly_loss_pct", 0) or 0)
+        if (limit > 0 and not self.state.get("week_halted")
+                and loss_limit_reached(float(self.state.get("week_start_equity") or 0),
+                                       account.equity, limit)):
+            self.state["week_halted"] = True
+            self._save_state()
+            self._disarm(f"Weekly loss limit of {limit*100:.1f}% reached")
+
+    def _check_kill_switch(self, account):
+        if not self.state.get("kill_switch"):
+            peak = float(self.state.get("peak_equity") or account.equity)
+            drawdown = max(0.0, (peak - account.equity) / peak) if peak > 0 else 0.0
+            # Judge the error rate only once there are 10 entry attempts to go on.
+            recent = self._order_outcomes[-10:]
+            error_rate = sum(recent) / len(recent) if len(recent) >= 10 else 0.0
+            dd_limit = float(self.cfg.get("kill_switch_drawdown_pct", 0) or 0) or float("inf")
+            err_limit = float(self.cfg.get("kill_switch_error_rate", 0) or 0) or float("inf")
+            if not kill_switch_reached(drawdown, error_rate, dd_limit, err_limit):
+                return
+            cause = (f"drawdown {drawdown*100:.1f}% from peak" if drawdown >= dd_limit
+                     else f"{error_rate*100:.0f}% of recent orders failed")
+            self.state["kill_switch"] = cause
+            self._save_state()
+            self._disarm(f"Kill switch tripped: {cause}")
+
+        # Flatten, and retry at most once a minute while positions remain open.
+        if not self._armed_this_session or time.time() - self._last_flatten_attempt < 60:
+            return
+        if any(p.magic == self.cfg["magic_number"] for p in (mt5.positions_get() or [])):
+            self._last_flatten_attempt = time.time()
+            self.close_all()
+
+    def _sync_closed_trades(self):
+        """Add newly closed bot positions (including SL/TP hits) to today's loss streak."""
+        try:
+            now = datetime.now()
+            deals = mt5.history_deals_get(now - timedelta(days=14), now + timedelta(days=2))
+            open_ids = {getattr(p, "ticket", None) for p in (mt5.positions_get() or [])}
+        except Exception as exc:
+            self._log(f"⚠️ Could not read deal history: {exc}", "WARN")
+            return
+        if deals is None:
+            return
+
+        ours = {d.position_id for d in deals
+                if d.entry == 0 and d.magic == self.cfg["magic_number"]}
+        closed = {}   # position id -> [net profit, last closing time]
+        for d in deals:
+            if d.position_id not in ours or d.position_id in open_ids:
+                continue
+            total = closed.setdefault(d.position_id, [0.0, 0])
+            total[0] += (d.profit + d.swap + d.commission + getattr(d, "fee", 0.0))
+            if d.entry != 0:
+                total[1] = max(total[1], d.time)
+
+        counted = self.state.setdefault("counted_positions", [])
+        new = sorted((t, pid, net) for pid, (net, t) in closed.items() if t and pid not in counted)
+        baseline = self.state.get("streak_needs_baseline", False)
+        if not new and not baseline:
+            return
+        counted.extend(pid for _, pid, _ in new)
+        del counted[:-1000]
+        if baseline:   # trades closed before today do not count towards today's streak
+            self.state["consecutive_losses"] = []
+            self.state["streak_needs_baseline"] = False
+        else:
+            streak = self.state.setdefault("consecutive_losses", [])
+            streak.extend(net < 0 for _, _, net in new)
+            del streak[:-100]
+        self._save_state()
+
+    def _open_risk(self) -> Tuple[float, Dict[str, float]]:
+        """Stop-loss risk of open bot positions as a fraction of balance: (total, per currency)."""
+        account = mt5.account_info()
+        balance = float(getattr(account, "balance", 0) or 0)
+        total, exposure = 0.0, {}
+        if balance <= 0:
+            return total, exposure
+        for p in (mt5.positions_get() or []):
+            if getattr(p, "magic", None) != self.cfg["magic_number"] or not getattr(p, "sl", 0.0):
+                continue
+            info = mt5.symbol_info(p.symbol)
+            if not info or getattr(info, "trade_tick_size", 0.0) <= 0:
+                continue
+            risk = (abs(p.price_open - p.sl) / info.trade_tick_size
+                    * info.trade_tick_value * p.volume) / balance
+            total += risk
+            for currency in self._currencies(p.symbol):
+                exposure[currency] = exposure.get(currency, 0.0) + risk
+        return total, exposure
+
+    @staticmethod
+    def _currencies(symbol: str) -> tuple:
+        pair = str(symbol)[:6]
+        return (pair[:3], pair[3:]) if len(pair) == 6 and pair.isalpha() else ()
+
+    def _apply_portfolio_limits(self, symbol: str, lots: float, price: float, sl_dist: float,
+                                is_buy: bool, info: Any, account: Any) -> Tuple[float, str]:
+        """Enforce leverage, stop-out distance and currency exposure on a sized entry.
+
+        Returns (lots, ""), possibly with lots reduced, or (0.0, reason) to reject.
+        """
+        tick_size = float(getattr(info, "trade_tick_size", 0.0) or 0.0)
+        tick_value = float(getattr(info, "trade_tick_value", 0.0) or 0.0)
+        equity = float(getattr(account, "equity", 0.0) or 0.0)
+        max_leverage = float(self.cfg.get("max_leverage", 0) or 0)
+
+        if max_leverage > 0 and equity > 0 and tick_size > 0 and tick_value > 0:
+            used = 0.0
+            for p in (mt5.positions_get() or []):
+                p_info = mt5.symbol_info(p.symbol)
+                if p_info and getattr(p_info, "trade_tick_size", 0.0) > 0:
+                    p_price = getattr(p, "price_current", 0.0) or p.price_open
+                    used += p.volume * p_price / p_info.trade_tick_size * p_info.trade_tick_value
+            per_lot = price / tick_size * tick_value   # notional in account currency
+            if leverage_limit_reached(used + lots * per_lot, equity, max_leverage):
+                step = float(getattr(info, "volume_step", 0.01) or 0.01)
+                room = max(0.0, max_leverage * equity - used)
+                lots = round(float(np.floor(room / per_lot / step)) * step, 8)
+                if lots < float(getattr(info, "volume_min", 0.01) or 0.01):
+                    return 0.0, f"max leverage {max_leverage:g}x leaves no room for the minimum lot"
+                self._log(f"⚖️ [{symbol}] lots cut to {lots} to stay within {max_leverage:g}x leverage", "WARN")
+
+        level = float(self.cfg.get("stop_out_level", 0) or 0)
+        if level > 0 and equity > 0:
+            need = mt5.order_calc_margin(
+                mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL, symbol, lots, price
+            ) if hasattr(mt5, "order_calc_margin") else None
+            used_margin = float(getattr(account, "margin", 0.0) or 0.0) + float(need or 0.0)
+            if not stop_out_distance_ok(equity, used_margin, level):
+                return 0.0, f"margin use would leave less than {level*100:.0f}% of equity free"
+
+        limit = float(self.cfg.get("max_currency_exposure_pct", 0) or 0)
+        balance = float(getattr(account, "balance", 0.0) or 0.0)
+        if limit > 0 and balance > 0 and tick_size > 0:
+            new_risk = sl_dist / tick_size * tick_value * lots / balance
+            _, exposure = self._open_risk()
+            after = {c: exposure.get(c, 0.0) + new_risk for c in self._currencies(symbol)}
+            if currency_exposure_limit_reached(after, limit):
+                return 0.0, f"currency exposure would reach the {limit*100:.1f}% limit"
+        return lots, ""
+
+    def _record_entry(self, failed: bool):
+        self._order_outcomes.append(failed)
+        del self._order_outcomes[:-10]
+        if not failed:
+            self.state["trades_today"] = int(self.state.get("trades_today", 0) or 0) + 1
+            self._save_state()
 
     # --------------------------------------------------------
     # Position Sizing & Trailing SL / Partial TP
@@ -849,15 +1063,26 @@ class BotEngine:
         return max(float(self.cfg.get("drawdown_risk_floor", 0.25)), multiplier)
 
     def _calc_lots(self, balance: float, sl_dist: float, info: Any, confidence: float) -> float:
-        risk_cash = balance * self.cfg["risk_per_trade"] * self._drawdown_risk_multiplier(balance)
         if info.trade_tick_size <= 0 or info.trade_tick_value <= 0 or sl_dist <= 0:
             return info.volume_min
-
-        loss_per_lot = (sl_dist / info.trade_tick_size) * info.trade_tick_value
-        if loss_per_lot <= 0:
-            return info.volume_min
-
-        lots = risk_cash / loss_per_lot
+        instrument = InstrumentInfo(
+            name=getattr(info, "name", ""),
+            point=float(getattr(info, "point", 0.0) or 0.0),
+            digits=int(getattr(info, "digits", 0) or 0),
+            tick_size=float(info.trade_tick_size),
+            tick_value=float(info.trade_tick_value),
+            contract_size=float(getattr(info, "trade_contract_size", 0.0) or 0.0),
+            volume_min=float(getattr(info, "volume_min", 0.01) or 0.01),
+            volume_max=float(getattr(info, "volume_max", 100.0) or 100.0),
+            volume_step=float(getattr(info, "volume_step", 0.01) or 0.01),
+            stops_level=int(getattr(info, "trade_stops_level", 0) or 0),
+            freeze_level=int(getattr(info, "trade_freeze_level", 0) or 0),
+        )
+        risk_fraction = (
+            float(self.cfg["risk_per_trade"])
+            * self._drawdown_risk_multiplier(balance)
+        )
+        lots = calculate_position_size(balance, risk_fraction, sl_dist, instrument)
         if self.cfg.get("enable_confidence_sizing", True):
             min_c = self.cfg.get("min_confidence", 0.55)
             c_factor = 0.6 + 0.6 * ((max(min_c, min(1.0, confidence)) - min_c) / max(0.01, 1.0 - min_c))
@@ -1140,7 +1365,24 @@ class BotEngine:
             if res is None:
                 return res
             code = res.retcode
+            if code != mt5.TRADE_RETCODE_DONE:
+                self._log(
+                    f"[{symbol}] Rejected: retcode={code}, reason={RETCODE_HINTS.get(code, 'broker rejection')}",
+                    "WARN",
+                )
             if code == mt5.TRADE_RETCODE_DONE:
+                filled = float(getattr(res, "volume", request.get("volume", 0.0)) or request.get("volume", 0.0))
+                requested = float(request.get("volume", 0.0) or 0.0)
+                fill_type = "PARTIAL" if filled + 1e-12 < requested else "FULL"
+                fill_price = getattr(res, "price", request.get("price", 0.0))
+                intended = request.get("price", 0.0)
+                slip = abs(float(fill_price or intended) - float(intended or 0.0))
+                self._log(
+                    f"[{symbol}] Fill: type={fill_type}, intended={intended}, "
+                    f"filled={fill_price}, slippage={slip:.5f}, "
+                    f"requested_volume={requested}, filled_volume={filled}",
+                    "INFO",
+                )
                 return res
             # Wrong filling mode: switch to the next one immediately (does not use up an attempt)
             if code == invalid_fill and fills and fill_idx + 1 < len(fills):
@@ -1363,8 +1605,15 @@ class BotEngine:
             return False, "bot is paused"
         if confidence < self.cfg["min_confidence"]:
             return False, f"confidence {confidence*100:.1f}% < min {self.cfg['min_confidence']*100:.0f}%"
-        if self.state.get("halted", False):
-            return False, "daily loss limit reached"
+        if self._halt_reason():
+            return False, self._halt_reason()
+        trades_today = int(self.state.get("trades_today", 0) or 0)
+        max_trades = int(self.cfg.get("max_trades_per_day", 0) or 0)
+        if trade_count_limit_reached(trades_today, max_trades):
+            return False, f"max trades per day reached ({trades_today}/{max_trades})"
+        loss_limit = int(self.cfg.get("consecutive_loss_limit", 0) or 0)
+        if consecutive_loss_limit_reached(self.state.get("consecutive_losses", []), loss_limit):
+            return False, f"consecutive-loss circuit breaker reached ({loss_limit})"
         if not self._within_session():
             return False, "outside trading session hours"
         if self._in_news_blackout(symbol):
@@ -1378,11 +1627,23 @@ class BotEngine:
             if open_n >= max_pos:
                 return False, f"max concurrent positions reached ({open_n}/{max_pos})"
 
+        open_risk_fraction, exposure = self._open_risk()
+        if total_risk_limit_reached(open_risk_fraction, float(self.cfg["max_total_risk_pct"])):
+            return False, f"total open risk reached ({open_risk_fraction*100:.2f}%/{float(self.cfg['max_total_risk_pct'])*100:.1f}%)"
+        pair_exposure = {c: exposure.get(c, 0.0) for c in self._currencies(symbol)}
+        currency_limit = float(self.cfg.get("max_currency_exposure_pct", 0) or 0)
+        if currency_exposure_limit_reached(pair_exposure, currency_limit):
+            return False, "currency exposure limit reached"
+
         info = mt5.symbol_info(symbol)
         if not info:
             return False, "cannot get symbol info"
-        if info.spread > self.cfg["max_spread_points"]:
+        if not live_spread_allowed(info, self.cfg["max_spread_points"]):
             return False, f"spread {info.spread} > max {self.cfg['max_spread_points']}"
+        if not self.quote_freshness.is_fresh(
+            symbol, mt5.symbol_info_tick, float(self.cfg.get("max_tick_age_sec", 5.0))
+        ):
+            return False, "tick quote is stale"
 
         # MTF confirmation (looser strictness tiers can turn this off)
         tf_conf = TIMEFRAME_MAP.get(self.cfg.get("mtf_confirmation_timeframe", "H1"), mt5.TIMEFRAME_H1)
@@ -1415,6 +1676,7 @@ class BotEngine:
                 self._log(f"🚀 [{symbol}] Opening Deriv Accumulator (Growth: {int(growth*100)}%, Stake: ${stake:.2f})...", "INFO")
                 pos = self.deriv_engine.open_accumulator(symbol, stake=stake, growth_rate=growth)
                 if pos:
+                    self._record_entry(failed=False)
                     self._emit("trade", action="OPEN", symbol=symbol, signal="ACCU", volume=stake,
                                price=pos.get("price_open", stake), retcode=10009, comment=f"Deriv ACCU {int(growth*100)}%")
                     return
@@ -1471,6 +1733,14 @@ class BotEngine:
                        comment=f"lot size computed as {lots} (check risk % / broker min volume)")
             return
 
+        lots, limit_note = self._apply_portfolio_limits(
+            symbol, lots, price, sl_dist, is_buy, info, account)
+        if limit_note:
+            self._log(f"🛡️ [{symbol}] Entry blocked: {limit_note}", "WARN")
+            self._emit("trade", action="REJECTED", symbol=symbol, signal=signal, retcode=None,
+                       comment=limit_note)
+            return
+
         req = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": symbol,
@@ -1486,6 +1756,7 @@ class BotEngine:
         res = self._send_order_with_retry(req, symbol)
         if res and res.retcode == mt5.TRADE_RETCODE_DONE:
             self._consecutive_order_failures = 0
+            self._record_entry(failed=False)
             self._log(f"🚀 [{symbol}] Opened {signal} {lots} lots @ {price:.5f} (SL {sl}, TP {tp})", "INFO")
             self._log_trade(symbol, "OPEN", signal, lots, price, sl, tp, res.retcode, res.comment)
             self._emit("trade", action="OPEN", symbol=symbol, signal=signal, volume=lots, price=price, sl=sl, tp=tp, retcode=res.retcode)
@@ -1496,6 +1767,7 @@ class BotEngine:
             # wrong filling mode, etc.) with the dashboard still showing a green
             # "passed all filters" signal and no indication anything went wrong.
             self._consecutive_order_failures += 1
+            self._record_entry(failed=True)
             code = getattr(res, "retcode", None)
             comment = getattr(res, "comment", None)
             mt5_err = mt5.last_error()
@@ -1567,7 +1839,8 @@ class BotEngine:
             "is_demo": account.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO if account else deriv_acc.get("is_demo", True),
             "balance": account.balance if account else deriv_acc.get("balance", 0.0),
             "equity": account.equity if account else deriv_acc.get("balance", 0.0),
-            "halted": self.state.get("halted", False),
+            "halted": bool(self._halt_reason()),
+            "halt_reason": self._halt_reason(),
             "paused": self.paused,
             "live_trading": self.live_trading,
             "positions": bot_pos,
@@ -1593,6 +1866,31 @@ class BotEngine:
     # --------------------------------------------------------
     # Public Utility Methods for UI
     # --------------------------------------------------------
+
+    def loss_limit_reached(self, opening_equity: float, current_equity: float,
+                           limit_fraction: float) -> bool:
+        return loss_limit_reached(opening_equity, current_equity, limit_fraction)
+
+    def trade_count_limit_reached(self, trades_today: int, limit: int) -> bool:
+        return trade_count_limit_reached(trades_today, limit)
+
+    def consecutive_loss_limit_reached(self, results: Iterable[bool],
+                                       limit: int) -> bool:
+        return consecutive_loss_limit_reached(results, limit)
+
+    def currency_exposure_limit_reached(self, exposure: dict,
+                                        limit_fraction: float) -> bool:
+        return currency_exposure_limit_reached(exposure, limit_fraction)
+
+    def total_risk_limit_reached(self, open_risk_fraction: float,
+                                 limit_fraction: float) -> bool:
+        return total_risk_limit_reached(open_risk_fraction, limit_fraction)
+
+    def kill_switch_reached(self, drawdown_fraction: float, error_rate: float,
+                            drawdown_limit: float, error_limit: float) -> bool:
+        return kill_switch_reached(
+            drawdown_fraction, error_rate, drawdown_limit, error_limit
+        )
 
     def get_broker_symbols(self, category: str = "forex") -> List[dict]:
         """Discovers real symbol list from the connected broker via mt5.symbols_get()."""

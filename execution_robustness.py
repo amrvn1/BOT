@@ -31,18 +31,6 @@ class IncrementalBarCache:
         return [dict(bar) for bar in table.values()]
 
 
-def tick_is_fresh(tick, now_epoch: float, max_age_sec: float = 5.0) -> bool:
-    stamp = getattr(tick, "time", None)
-    if stamp is None:
-        stamp = getattr(tick, "time_msc", None)
-        if stamp is not None:
-            stamp = float(stamp) / 1000.0
-    if stamp is None:
-        return False
-    age = float(now_epoch) - float(stamp)
-    return 0.0 <= age <= float(max_age_sec)
-
-
 class QuoteFreshness:
     """Decide whether quotes are updating, without comparing clocks.
 

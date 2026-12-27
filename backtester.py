@@ -25,14 +25,14 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.metrics import f1_score
-from feature_pipeline import FEATURES, STRICTNESS_TIERS
+from feature_pipeline import STRICTNESS_TIERS
 from feature_pipeline import create_features as _shared_create_features
 from feature_pipeline import create_target as _shared_create_target
 from feature_pipeline import feature_names, regime_strategy_signal
-from cost_model import CostModel, is_stop_triggered, cost_fraction_of_stop, break_even_win_rate, rollover_count
-from session_analysis import add_regime_columns, broker_time, classify_session, news_blackout_allows, regime_filter_allows, spread_gate_allows
+from cost_model import CostModel, is_stop_triggered, cost_fraction_of_stop, break_even_win_rate
+from session_analysis import add_regime_columns, broker_time, news_blackout_allows, regime_filter_allows, spread_gate_allows
 from context_features import add_context_features
-from bug_audit import sharpe_status, swap_charge
+from indicators import sharpe_status, swap_charge
 
 try:
     import xgboost as xgb
@@ -395,7 +395,6 @@ def simulate_trades(
     The last bar closes any open position at its close price.
     """
     pip = _pip_size(symbol, config.get("pip_size"))
-    spread = float(config["spread_cost_pips_estimate"]) * pip
     slippage = float(config.get("slippage_pips", 0.0)) * pip
     fill_mode = str(config.get("fill_mode", "conservative")).lower()
     cost_model = CostModel(
@@ -409,9 +408,6 @@ def simulate_trades(
         pip_size=pip,
     )
     min_conf = float(config["min_confidence"])
-    half_spread = spread / 2.0
-    entry_cost = half_spread + slippage
-    exit_cost = half_spread + slippage
 
     enable_partial = bool(config.get("enable_partial_close", True))
     partial_ratio = float(config.get("partial_close_ratio", 0.5))
@@ -573,7 +569,6 @@ def simulate_trades(
         total_pnl_price = partial_fraction * partial_leg + remainder * final_leg
         entry_ts = pd.Timestamp(test.iloc[entry_idx]["time"])
         exit_ts = pd.Timestamp(test.iloc[exit_idx]["time"])
-        hold_days = max(0.0, (exit_ts - entry_ts).total_seconds() / 86400.0)
         charge = swap_charge(
             entry_time=str(entry_ts),
             exit_time=str(exit_ts),

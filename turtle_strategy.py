@@ -6,7 +6,6 @@ verified. It implements the user-published 20/10/ATR rules and day wrapper.
 
 from __future__ import annotations
 
-from typing import Iterable
 import numpy as np
 import pandas as pd
 

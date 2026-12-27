@@ -7,10 +7,7 @@ from installed or read-only directories.
 """
 
 import os
-import sys
 import json
-import shutil
-from pathlib import Path
 
 
 APP_NAME = "MT5AIBot"

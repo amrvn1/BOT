@@ -8,7 +8,6 @@ import sys
 import types
 import os
 import queue
-import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -892,14 +891,6 @@ class TestExecutionRobustness(unittest.TestCase):
         bars = cache.get("EURUSD", "M5")
         self.assertEqual([b["time"] for b in bars], [1, 2, 3])
         self.assertEqual(bars[-1]["close"], 1.103)
-
-    def test_stale_tick_is_rejected(self):
-        from execution_robustness import tick_is_fresh
-
-        now = 1_700_000_100
-        tick = types.SimpleNamespace(time=1_700_000_050)
-        self.assertTrue(tick_is_fresh(tick, now, max_age_sec=60))
-        self.assertFalse(tick_is_fresh(tick, now, max_age_sec=10))
 
     def test_spread_gate_rejects_wide_live_spread(self):
         from execution_robustness import live_spread_allowed

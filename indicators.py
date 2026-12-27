@@ -1,4 +1,4 @@
-"""Focused bug-class audit helpers and hand-verifiable math."""
+"""Indicator implementations and hand-verifiable trading math."""
 
 from __future__ import annotations
 

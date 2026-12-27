@@ -15,7 +15,6 @@ import threading
 import sqlite3
 from collections import deque
 from datetime import datetime, timedelta
-from typing import Optional, List, Dict, Any
 
 import customtkinter as ctk
 from tkinter import messagebox, filedialog, ttk
@@ -29,8 +28,7 @@ import matplotlib.dates as mdates
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from app_config import (
-    load_settings, save_settings, SQLITE_DB_FILE,
-    TRADE_LOG_FILE, DEFAULT_SETTINGS
+    load_settings, save_settings, SQLITE_DB_FILE
 )
 from bot_engine import RETCODE_HINTS, BotEngine, STRICTNESS_TIERS
 
@@ -1536,11 +1534,10 @@ class DesktopApp(ctk.CTk):
         def _do_test():
             from deriv_engine import DerivEngine
             if token.startswith("pat_"):
-                ok, msg, details = DerivEngine.authenticate_pat(token, app_id)
+                ok, msg, _ = DerivEngine.authenticate_pat(token, app_id)
             else:
                 ok = True
                 msg = "Classic token detected. Standard legacy endpoint mode."
-                details = {}
 
             def _update_ui():
                 self.deriv_test_btn.configure(state="normal", text="⚡ Test Connection")

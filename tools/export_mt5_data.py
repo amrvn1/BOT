@@ -5,7 +5,7 @@ The script saves <SYMBOL>_M15.csv and <SYMBOL>_H1.csv in the output folder.
 Each file has columns: time,open,high,low,close,tick_volume.
 
 Example:
-    python export_mt5_data.py --out-dir data --years 4 \
+    python tools/export_mt5_data.py --out-dir data --years 4 \
         --symbols EURUSD,GBPUSD,AUDUSD,USDJPY,USDCAD
 
 Then run the gate:

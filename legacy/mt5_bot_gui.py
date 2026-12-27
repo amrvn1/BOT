@@ -31,7 +31,6 @@ import threading
 import csv
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
-from datetime import datetime
 
 
 GUI_SETTINGS_FILE = "gui_settings.json"

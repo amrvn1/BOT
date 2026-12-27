@@ -9,8 +9,7 @@ dist/
 .DS_Store
 
 config.json
-
-config.json
+dashboard.html
 reports/
 
 build_log.txt

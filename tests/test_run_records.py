@@ -1,10 +1,7 @@
-import hashlib
-import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from backtester import load_ohlcv_csv, run_cost_stress
 from run_records import (
     config_hash,
     create_run_record,

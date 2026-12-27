@@ -7,7 +7,7 @@ can be unit-tested without a running MT5 terminal, without the
 MetaTrader5 package installed, and without touching a real account.
 
 Usage:
-    Keep this file in the same folder as mt5_ai_bot_v5.py, then run:
+    The bot script lives in ../legacy/. From the project root, run:
         python test_bot_logic.py
 """
 
@@ -68,7 +68,7 @@ sys.modules["MetaTrader5"] = mt5_stub
 
 # Make sure the bot module (same folder as this file) is importable
 # even though we're about to chdir into a scratch directory.
-_script_dir = os.path.dirname(os.path.abspath(__file__))
+_script_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "legacy")
 sys.path.insert(0, _script_dir)
 
 # Run from a temp directory so config.json / bot_state.json / logs

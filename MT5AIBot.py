@@ -6,7 +6,6 @@ and launches the unified desktop station application.
 """
 
 import sys
-import os
 import ctypes
 
 # Force UTF-8 stream encoding

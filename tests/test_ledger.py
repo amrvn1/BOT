@@ -84,6 +84,8 @@ class IndependentLedgerTests(unittest.TestCase):
         from pathlib import Path
 
         record_path = Path("reports/runs/increment1_baseline/run_record.json")
+        if not record_path.is_file():
+            self.skipTest("needs the locally generated reports/ folder")
         record = json.loads(record_path.read_text(encoding="utf-8"))
         for label in ("1x", "2x", "3x"):
             trades = [

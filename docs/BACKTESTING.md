@@ -85,7 +85,7 @@ Data files must be MT5-exported CSVs named `<SYMBOL>_M15.csv`. Optionally put
 Each fold trains the model once, then simulates the same out-of-sample
 predictions at each cost level, so level-to-level differences come only from
 costs. The report has per-symbol, per-cost aggregates and per-fold profit
-factor, expectancy in R, max drawdown and trade count. `make_synthetic_data.py`
+factor, expectancy in R, max drawdown and trade count. `tools/make_synthetic_data.py`
 can generate fake multi-year, multi-symbol files to test the harness only; do
 not use synthetic data for a real go/no-go decision.
 

@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from bug_audit import (
+from indicators import (
     bollinger_population_width,
     leverage_stop_out,
     sharpe_status,

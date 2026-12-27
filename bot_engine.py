@@ -8,7 +8,6 @@ Contains NO UI code.
 """
 
 import os
-import sys
 import math
 import time
 import json
@@ -40,12 +39,12 @@ except ImportError:
     HAS_REQUESTS = False
 
 from app_config import (
-    APP_DIR, SETTINGS_FILE, STATE_FILE, TRADE_LOG_FILE,
-    DRIFT_LOG_FILE, SLIPPAGE_LOG_FILE, SQLITE_DB_FILE,
+    APP_DIR, STATE_FILE, TRADE_LOG_FILE,
+    SQLITE_DB_FILE,
     MODELS_ARCHIVE_DIR, DEFAULT_SETTINGS, save_settings
 )
 from feature_pipeline import (
-    FEATURES, TIMEFRAME_MINUTES, STRICTNESS_TIERS, create_features, create_target,
+    TIMEFRAME_MINUTES, STRICTNESS_TIERS, create_features, create_target,
     feature_names, regime_strategy_signal,
 )
 from deriv_engine import DerivEngine

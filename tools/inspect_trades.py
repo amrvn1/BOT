@@ -1,7 +1,7 @@
 """Read-only viewer for the bot's trade database.
 
-Run:  python inspect_trades.py            (shows the newest 40 rows)
-      python inspect_trades.py 200        (shows the newest 200 rows)
+Run:  python tools/inspect_trades.py            (shows the newest 40 rows)
+      python tools/inspect_trades.py 200        (shows the newest 200 rows)
 
 Use it to see exactly what is stored, with the raw action / retcode / comment values.
 Nothing is modified or deleted.

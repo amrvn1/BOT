@@ -4,7 +4,7 @@ This data is fake. Do not use it to judge whether the strategy has an edge.
 Use real MT5 exports for a real gate decision.
 
 Example:
-    python make_synthetic_data.py --out-dir data/synthetic5 --years 3
+    python tools/make_synthetic_data.py --out-dir data/synthetic5 --years 3
 """
 
 from __future__ import annotations

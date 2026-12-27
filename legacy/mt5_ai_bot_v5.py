@@ -589,7 +589,7 @@ def telegram_poll_loop():
                     )
                     send_telegram_alert(help_text)
 
-        except Exception as e:
+        except Exception:
             time.sleep(CFG.get("telegram_poll_interval_sec", 5))
 
 

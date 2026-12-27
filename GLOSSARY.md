@@ -1,0 +1,9 @@
+# Trading Bot Glossary
+
+- **Bar**: One OHLCV candle (`open`, `high`, `low`, `close`, `tick_volume`) covering a fixed timeframe interval (e.g., 15 minutes on M15, 1 hour on H1). Only **completed** bars should be used to compute indicators and generate signals.
+- **Close time vs. open time**: MT5 stamps each bar with its **open time** (when the bar starts). Its **close time** is `open_time + bar_duration` (e.g., an H1 bar stamped `10:00` does not finish until `11:00`). Merging higher-timeframe data on open time leaks future price action; leak-free merges must align on close time so a base bar only sees higher-timeframe bars that have already closed.
+- **Gate**: A deterministic, rule-based pre-condition that must pass before a trade candidate can proceed (here, the ADX trend threshold, fast/slow EMA alignment, and shifted breakout check).
+- **Filter**: A secondary check applied on top of a signal or gate to reject unfavourable trades—such as the AI model direction/confidence check, spread cap, trading session window, news blackout, loss cooldown, or correlation guard.
+- **Fold**: One chronological train/test split in walk-forward validation. The model is trained strictly on bars before the fold's test window and evaluated out of sample on the unseen test window.
+- **Purge / Embargo**: A time gap inserted between the end of a training fold and the start of its test fold so training samples whose forward label horizons overlap the test window are removed (**purged**), and adjacent post-train bars are skipped (**embargoed**) to prevent serial-correlation leakage across the boundary.
+- **R**: One unit of initial trade risk—the price distance from entry to the initial stop-loss (`SL`), or the cash risked at that stop distance. Expressing trade outcomes in `R` (e.g., `+2.0 R` win, `-1.0 R` stop-out) normalizes performance across symbols, ATR regimes, and account sizes; **expectancy in R** is the average `R` gained or lost per trade.

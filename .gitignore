@@ -15,3 +15,5 @@ reports/
 
 build_log.txt
 data/
+
+.copilot-pending-worktree-cleanup-*

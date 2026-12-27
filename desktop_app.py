@@ -1644,10 +1644,10 @@ class DesktopApp(ctk.CTk):
     def _on_reset_daily_loss(self):
         if not messagebox.askyesno(
             "Reset Daily Loss Guard",
-            "This overrides today's daily-loss halt and starts a new loss baseline "
-            "from the current account equity.\n\n"
+            "This overrides any tripped risk guard (daily loss, weekly loss or kill switch) "
+            "and starts a new baseline from the current account equity.\n\n"
             "Live Trading will remain OFF and must be armed separately.\n\n"
-            "Reset the daily-loss guard?",
+            "Reset the risk guard?",
             icon="warning",
         ):
             return
@@ -1775,7 +1775,7 @@ class DesktopApp(ctk.CTk):
         # Engine State Chip
         if data.get("halted"):
             self.card_status.val_label.configure(text="HALTED", text_color=C["red"])
-            self.card_status.sub_label.configure(text="Daily Loss Tripped")
+            self.card_status.sub_label.configure(text=data.get("halt_reason") or "Risk Guard Tripped")
             try:
                 self.card_status.accent_bar.configure(fg_color=C["red"])
             except Exception:

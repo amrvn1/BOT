@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from collections import OrderedDict
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 
 class IncrementalBarCache:
@@ -40,6 +41,54 @@ def tick_is_fresh(tick, now_epoch: float, max_age_sec: float = 5.0) -> bool:
         return False
     age = float(now_epoch) - float(stamp)
     return 0.0 <= age <= float(max_age_sec)
+
+
+class QuoteFreshness:
+    """Decide whether quotes are updating, without comparing clocks.
+
+    MT5 tick times are in broker server time, so they cannot be compared with
+    the PC clock. A quote counts as fresh only if its timestamp is seen to
+    change within ``max_age_sec`` as measured by the local monotonic clock.
+    """
+
+    def __init__(self, poll_sec: float = 0.2,
+                 clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep):
+        self.poll_sec = float(poll_sec)
+        self._clock = clock
+        self._sleep = sleep
+        # symbol -> (tick stamp, when last read, when a change was last seen)
+        self._seen: dict = {}
+
+    @staticmethod
+    def _stamp(tick):
+        return getattr(tick, "time_msc", None) or getattr(tick, "time", None)
+
+    def is_fresh(self, symbol: str, read_tick: Callable, max_age_sec: float = 5.0) -> bool:
+        """``read_tick(symbol)`` returns the latest tick. May wait up to ``max_age_sec``."""
+        stamp = self._stamp(read_tick(symbol))
+        if stamp is None:
+            return False
+        now = self._clock()
+        previous = self._seen.get(symbol)
+        if previous:
+            old_stamp, read_at, changed_at = previous
+            if stamp != old_stamp and now - read_at <= max_age_sec:
+                self._seen[symbol] = (stamp, now, now)
+                return True
+            if stamp == old_stamp and changed_at is not None and now - changed_at <= max_age_sec:
+                self._seen[symbol] = (stamp, now, changed_at)
+                return True
+        deadline = now + max_age_sec
+        while self._clock() < deadline:
+            self._sleep(self.poll_sec)
+            latest = self._stamp(read_tick(symbol))
+            if latest is not None and latest != stamp:
+                seen_at = self._clock()
+                self._seen[symbol] = (latest, seen_at, seen_at)
+                return True
+        self._seen[symbol] = (stamp, self._clock(), None)
+        return False
 
 
 def live_spread_allowed(info, max_spread_points: float) -> bool:
